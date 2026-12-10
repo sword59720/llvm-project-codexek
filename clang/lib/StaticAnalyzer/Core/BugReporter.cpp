@@ -3207,10 +3207,13 @@ void BugReporter::FlushReport(BugReportEquivClass &EQ) {
     if (getAnalyzerOptions().AnalyzerDisplayProgress ||
         getAnalyzerOptions().AnalyzerNoteAnalysisEntryPoints) {
       const Decl *EntryPoint = getAnalysisEntryPoint();
-      Pieces.push_front(std::make_shared<PathDiagnosticEventPiece>(
-          PathDiagnosticLocation{EntryPoint->getLocation(), getSourceManager()},
-          "[debug] analyzing from " +
-              AnalysisDeclContext::getFunctionName(EntryPoint)));
+      // Translation-unit checkers do not have a source location for the
+      // entry point itself. The report retains its own valid location.
+      if (EntryPoint && EntryPoint->getLocation().isValid())
+        Pieces.push_front(std::make_shared<PathDiagnosticEventPiece>(
+            PathDiagnosticLocation{EntryPoint->getLocation(), getSourceManager()},
+            "[debug] analyzing from " +
+                AnalysisDeclContext::getFunctionName(EntryPoint)));
     }
     Consumer->HandlePathDiagnostic(std::move(PD));
   }

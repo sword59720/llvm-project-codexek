@@ -3578,7 +3578,14 @@ static void RenderAnalyzerOptions(const ArgList &Args, ArgStringList &CmdArgs,
   // Disable the presentation of standard compiler warnings when using
   // --analyze.  We only want to show static analyzer diagnostics or frontend
   // errors.
-  CmdArgs.push_back("-w");
+  const bool SourceRecovery = llvm::any_of(
+      Args.filtered(options::OPT_Xclang), [](const Arg *A) {
+        StringRef Value(A->getValue());
+        return Value == "cx-tolerate-source-errors=true" ||
+               Value.starts_with("cx-tolerate-source-errors=true,");
+      });
+  if (!SourceRecovery)
+    CmdArgs.push_back("-w");
 
   // Add -Xanalyzer arguments when running as analyzer.
   Args.AddAllArgValues(CmdArgs, options::OPT_Xanalyzer);

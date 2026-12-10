@@ -1,0 +1,68 @@
+// RUN: split-file %s %t
+// RUN: not %clang_analyze_cc1 -x c -analyzer-checker=core -analyzer-display-progress %t/missing.c 2>&1 | FileCheck %s --check-prefix=STRICT
+// RUN: not %clang_analyze_cc1 -x c -analyzer-checker=core -analyzer-display-progress -analyzer-config cx-tolerate-source-errors=true %t/missing.c 2>&1 | FileCheck %s --check-prefix=RECOVER
+// RUN: not %clang_analyze_cc1 -x c++ -analyzer-checker=core -analyzer-display-progress -analyzer-config cx-tolerate-source-errors=true %t/missing.c 2>&1 | FileCheck %s --check-prefix=RECOVER
+// RUN: not %clang_analyze_cc1 -x c -analyzer-checker=core -analyzer-display-progress -analyzer-config cx-tolerate-source-errors=true %t/incomplete.c 2>&1 | FileCheck %s --check-prefix=INCOMPLETE
+// RUN: not %clang_analyze_cc1 -x c++ -analyzer-checker=core -analyzer-display-progress -analyzer-config cx-tolerate-source-errors=true %t/incomplete.c 2>&1 | FileCheck %s --check-prefix=INCOMPLETE
+// RUN: not %clang_analyze_cc1 -x c++ -analyzer-checker=core -analyzer-display-progress -analyzer-config cx-tolerate-source-errors=true %t/template.cpp 2>&1 | FileCheck %s --check-prefix=TEMPLATE
+// RUN: not %clang_analyze_cc1 -analyzer-checker=core -analyzer-display-progress -analyzer-config cx-tolerate-source-errors=true %t/label.c 2>&1 | FileCheck %s --check-prefix=LABEL
+// RUN: not %clang_analyze_cc1 -analyzer-checker=cx.nonexistent -analyzer-config cx-tolerate-source-errors=true %t/missing.c 2>&1 | FileCheck %s --check-prefix=CONFIGURATION
+// RUN: not %clang_analyze_cc1 -triple x86_64-unknown-linux-gnu -std=c11 -analyzer-checker=core -analyzer-display-progress -analyzer-config cx-tolerate-source-errors=true %t/library.c 2>&1 | FileCheck %s --check-prefix=LIBRARY
+// RUN: not %clang_analyze_cc1 -analyzer-checker=core -analyzer-display-progress -analyzer-config cx-tolerate-source-errors=true %t/fatal.c 2>&1 | FileCheck %s --check-prefix=FATAL
+
+// STRICT: error: use of undeclared identifier 'sdk_value'
+// STRICT-NOT: ANALYZE
+// STRICT-NOT: codexek-source-analysis:
+
+// RECOVER: error: use of undeclared identifier 'sdk_value'
+// RECOVER: ANALYZE{{.*}}independent
+// RECOVER: codexek-source-analysis: complete recovered=1 syntax={{[1-9][0-9]*}} path={{[1-9][0-9]*}}
+
+// INCOMPLETE: error:
+// INCOMPLETE: ANALYZE{{.*}}independent
+// INCOMPLETE: codexek-source-analysis: complete recovered=1 syntax=1 path=1 skipped=1
+
+// TEMPLATE: error: no template named 'sdk_vector'
+// TEMPLATE: ANALYZE{{.*}}independent
+// TEMPLATE: codexek-source-analysis: complete recovered=1
+
+// LABEL: error: use of undeclared label 'sdk_label'
+// LABEL: ANALYZE{{.*}}independent
+// LABEL: codexek-source-analysis: complete recovered=1 syntax=1 path=1 skipped=1
+
+// CONFIGURATION: error: no analyzer checkers or packages are associated with 'cx.nonexistent'
+// CONFIGURATION: codexek-source-analysis: configuration-error
+
+// LIBRARY: error: call to undeclared library function 'printf'
+// LIBRARY: ANALYZE{{.*}}independent
+// LIBRARY: codexek-source-analysis: complete recovered=1
+
+// FATAL: fatal error:
+// FATAL-NOT: ANALYZE
+// FATAL: codexek-source-analysis: skipped
+
+//--- missing.c
+extern int sdk_declared(void);
+int affected(void) { return sdk_value; }
+int independent(void) { return sdk_declared(); }
+
+//--- incomplete.c
+struct SDK;
+int affected(struct SDK *arg) { return arg->member; }
+int independent(void) { return 0; }
+
+//--- template.cpp
+sdk_vector<int> value;
+int independent() { return 0; }
+
+//--- label.c
+int affected(void) { goto sdk_label; return 0; }
+int independent(void) { return 0; }
+
+//--- library.c
+int affected(void) { return printf("%d", 1); }
+int independent(void) { return 0; }
+
+//--- fatal.c
+#include "absent-cx-tolerant-test.h"
+int independent(void) { return 0; }

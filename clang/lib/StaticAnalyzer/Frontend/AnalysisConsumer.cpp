@@ -22,9 +22,13 @@
 #include "clang/Analysis/CodeInjector.h"
 #include "clang/Analysis/MacroExpansionContext.h"
 #include "clang/Analysis/PathDiagnostic.h"
+#include "clang/Basic/Diagnostic.h"
+#include "clang/Basic/DiagnosticSema.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/CrossTU/CrossTranslationUnit.h"
+#include "clang/Frontend/ChainedDiagnosticConsumer.h"
 #include "clang/Frontend/CompilerInstance.h"
+#include "clang/Lex/Lexer.h"
 #include "clang/Lex/Preprocessor.h"
 #include "clang/Rewrite/Core/Rewriter.h"
 #include "clang/StaticAnalyzer/Core/AnalyzerOptions.h"
@@ -36,6 +40,8 @@
 #include "clang/StaticAnalyzer/Core/PathSensitive/ExprEngine.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/Timer.h"
 #include "llvm/Support/raw_ostream.h"
@@ -71,6 +77,79 @@ static UnsignedEPStat CFGSize("CFGSize");
 
 namespace {
 
+class SourceRecoveryDiagnostics : public DiagnosticConsumer {
+  std::shared_ptr<bool> HasMissingSymbol;
+  const LangOptions &LangOpts;
+
+public:
+  SourceRecoveryDiagnostics(std::shared_ptr<bool> HasMissingSymbol,
+                            const LangOptions &LangOpts)
+      : HasMissingSymbol(std::move(HasMissingSymbol)), LangOpts(LangOpts) {}
+
+  void HandleDiagnostic(DiagnosticsEngine::Level Level,
+                        const Diagnostic &Info) override {
+    if (Level != DiagnosticsEngine::Error || Info.getLocation().isInvalid())
+      return;
+    switch (Info.getID()) {
+    case diag::err_undeclared_var_use:
+    case diag::err_undeclared_var_use_suggest:
+    case diag::err_undeclared_var_use_suggest_func_like_macro:
+    case diag::err_undeclared_use:
+    case diag::err_undeclared_use_suggest:
+    case diag::err_undeclared_label_use:
+    case diag::err_unknown_typename:
+    case diag::err_unknown_typename_suggest:
+    case diag::err_no_template:
+    case diag::err_no_template_suggest:
+    case diag::err_no_member_template:
+    case diag::err_no_member_template_suggest:
+    case diag::err_typename_nested_not_found:
+    case diag::ext_implicit_function_decl_c99:
+    case diag::ext_implicit_lib_function_decl:
+    case diag::ext_implicit_lib_function_decl_c99:
+    case diag::err_no_member:
+    case diag::err_incomplete_member_access:
+    case diag::err_incomplete_type:
+    case diag::err_incomplete_base_class:
+    case diag::err_sizeof_alignof_incomplete_or_sizeless_type:
+    case diag::err_template_instantiate_undefined:
+    case diag::err_typecheck_decl_incomplete_type:
+    case diag::err_typecheck_incomplete_tag:
+      *HasMissingSymbol = true;
+      break;
+    case diag::err_expected_namespace_name:
+      if (Info.hasSourceManager()) {
+        // This diagnostic also covers malformed syntax such as a missing
+        // identifier. Only admit the case where a name was written.
+        const auto &SM = Info.getSourceManager();
+        Token Name;
+        if (!Lexer::getRawToken(SM.getSpellingLoc(Info.getLocation()), Name,
+                                SM, LangOpts) &&
+            Name.isOneOf(tok::raw_identifier, tok::identifier))
+          *HasMissingSymbol = true;
+      }
+      break;
+    }
+  }
+};
+
+// CFG creation and symbolic execution expect a semantically valid body.
+// Detect invalid local declarations as well as expression recovery nodes.
+class RecoveredBody : public DynamicRecursiveASTVisitor {
+public:
+  bool VisitDecl(Decl *D) override { return !D->isInvalidDecl(); }
+
+  bool VisitExpr(Expr *E) override { return !E->containsErrors(); }
+
+  bool VisitDeclRefExpr(DeclRefExpr *E) override {
+    return !E->getDecl()->isInvalidDecl();
+  }
+
+  bool VisitGotoStmt(GotoStmt *S) override {
+    return S->getLabel()->getStmt() != nullptr;
+  }
+};
+
 StringRef getMainFileName(const CompilerInvocation &Invocation) {
   if (!Invocation.getFrontendOpts().Inputs.empty()) {
     const FrontendInputFile &Input = Invocation.getFrontendOpts().Inputs[0];
@@ -95,6 +174,20 @@ class AnalysisConsumer : public AnalysisASTConsumer,
   BugReporter *RecVisitorBR;
 
   std::vector<std::function<void(CheckerRegistry &)>> CheckerRegistrationFns;
+  std::shared_ptr<bool> HasMissingSymbol;
+  bool RecoveredTU = false;
+  unsigned SourceSyntaxBodies = 0;
+  unsigned SourcePathBodies = 0;
+  unsigned SourceSkippedBodies = 0;
+
+  void reportSourceAnalysis(StringRef Status) const {
+    if (HasMissingSymbol)
+      llvm::errs() << "codexek-source-analysis: " << Status
+                   << " recovered=" << unsigned(RecoveredTU)
+                   << " syntax=" << SourceSyntaxBodies
+                   << " path=" << SourcePathBodies
+                   << " skipped=" << SourceSkippedBodies << '\n';
+  }
 
 public:
   ASTContext *Ctx;
@@ -167,6 +260,22 @@ public:
 
     if (Opts.ShouldDisplayMacroExpansions)
       MacroExpansions.registerForPreprocessor(PP);
+
+    if (Opts.Config.lookup("cx-tolerate-source-errors") == "true") {
+      HasMissingSymbol = std::make_shared<bool>(false);
+      auto Observer =
+          std::make_unique<SourceRecoveryDiagnostics>(HasMissingSymbol,
+                                                      PP.getLangOpts());
+      auto &Diags = PP.getDiagnostics();
+      if (Diags.ownsClient()) {
+        auto Primary = Diags.takeClient();
+        Diags.setClient(new ChainedDiagnosticConsumer(std::move(Primary),
+                                                      std::move(Observer)));
+      } else if (auto *Primary = Diags.getClient()) {
+        Diags.setClient(new ChainedDiagnosticConsumer(Primary,
+                                                      std::move(Observer)));
+      }
+    }
 
     // Visitor options.
     ShouldWalkTypesOfTypeLocs = false;
@@ -276,6 +385,8 @@ public:
 
   /// Handle callbacks for arbitrary Decls.
   bool VisitDecl(Decl *D) override {
+    if (RecoveredTU && D->isInvalidDecl())
+      return true;
     AnalysisMode Mode = getModeForDecl(D, RecVisitorMode);
     if (Mode & AM_Syntax) {
       if (SyntaxCheckTimer)
@@ -621,14 +732,33 @@ void AnalysisConsumer::reportAnalyzerProgress(StringRef S) {
 }
 
 void AnalysisConsumer::HandleTranslationUnit(ASTContext &C) {
-  // Don't run the actions if an error has occurred with parsing the file.
   DiagnosticsEngine &Diags = PP.getDiagnostics();
-  if (Diags.hasErrorOccurred() || Diags.hasFatalErrorOccurred())
+  RecoveredTU = HasMissingSymbol && *HasMissingSymbol &&
+                Diags.hasErrorOccurred() && !Diags.hasFatalErrorOccurred();
+  if (Diags.hasFatalErrorOccurred() ||
+      (Diags.hasErrorOccurred() && !RecoveredTU)) {
+    reportSourceAnalysis("skipped");
     return;
+  }
+
+  // Avoid the call graph and inlining on a recovered AST. Analyzing valid
+  // bodies as independent roots lets unknown callees use the conservative
+  // call model instead of reaching a broken definition through inlining.
+  llvm::SaveAndRestore IPA(Opts.IPAMode);
+  llvm::SaveAndRestore CTUEnabled(Opts.IsNaiveCTUEnabled);
+  if (RecoveredTU) {
+    Opts.IPAMode = "none";
+    Opts.IsNaiveCTUEnabled = false;
+  }
 
   Ctx = &C;
+  const unsigned FrontendErrors = Diags.getNumErrors();
   checkerMgr = std::make_unique<CheckerManager>(*Ctx, Opts, PP, Plugins,
                                                 CheckerRegistrationFns);
+  if (HasMissingSymbol && Diags.getNumErrors() > FrontendErrors) {
+    reportSourceAnalysis("configuration-error");
+    return;
+  }
 
   Mgr = std::make_unique<AnalysisManager>(
       *Ctx, PP, std::move(PathConsumers), CreateStoreMgr, CreateConstraintMgr,
@@ -643,12 +773,14 @@ void AnalysisConsumer::HandleTranslationUnit(ASTContext &C) {
   if (Opts.ShouldIgnoreBisonGeneratedFiles &&
       fileContainsString("/* A Bison parser, made by", C)) {
     reportAnalyzerProgress("Skipping bison-generated file\n");
+    reportSourceAnalysis("skipped");
     return;
   }
 
   if (Opts.ShouldIgnoreFlexGeneratedFiles &&
       fileContainsString("/* A lexical scanner generated by flex", C)) {
     reportAnalyzerProgress("Skipping flex-generated file\n");
+    reportSourceAnalysis("skipped");
     return;
   }
 
@@ -656,6 +788,7 @@ void AnalysisConsumer::HandleTranslationUnit(ASTContext &C) {
   // on this file.
   if (Opts.DisableAllCheckers) {
     reportAnalyzerProgress("All checks are disabled using a supplied option\n");
+    reportSourceAnalysis("skipped");
     return;
   }
 
@@ -674,6 +807,7 @@ void AnalysisConsumer::HandleTranslationUnit(ASTContext &C) {
   if (!Opts.DumpEntryPointStatsToCSV.empty()) {
     EntryPointStat::dumpStatsAsCSV(Opts.DumpEntryPointStatsToCSV);
   }
+  reportSourceAnalysis("complete");
 }
 
 AnalysisConsumer::AnalysisMode
@@ -723,6 +857,11 @@ void AnalysisConsumer::HandleCode(Decl *D, AnalysisMode Mode,
   Mode = getModeForDecl(D, Mode);
   if (Mode == AM_None)
     return;
+  if (RecoveredTU &&
+      (D->isInvalidDecl() || !RecoveredBody().TraverseStmt(D->getBody()))) {
+    ++SourceSkippedBodies;
+    return;
+  }
 
   // Clear the AnalysisManager of old AnalysisDeclContexts.
   Mgr->ClearContexts();
@@ -740,6 +879,8 @@ void AnalysisConsumer::HandleCode(Decl *D, AnalysisMode Mode,
 
   if (Mode & AM_Syntax) {
     llvm::TimeRecord CheckerStartTime;
+    if (HasMissingSymbol)
+      ++SourceSyntaxBodies;
     if (SyntaxCheckTimer) {
       CheckerStartTime = SyntaxCheckTimer->getTotalTime();
       SyntaxCheckTimer->startTimer();
@@ -808,6 +949,8 @@ void AnalysisConsumer::RunPathSensitiveChecks(Decl *D,
   }
   Eng.ExecuteWorkList(Mgr->getAnalysisDeclContextManager().getTopStackFrame(D),
                       Mgr->options.MaxNodesPerTopLevelFunction);
+  if (HasMissingSymbol)
+    ++SourcePathBodies;
   if (ExprEngineTimer) {
     ExprEngineTimer->stopTimer();
     llvm::TimeRecord ExprEngineDuration =
@@ -833,14 +976,28 @@ void AnalysisConsumer::RunPathSensitiveChecks(Decl *D,
 
 std::unique_ptr<AnalysisASTConsumer>
 ento::CreateAnalysisConsumer(CompilerInstance &CI) {
-  // Disable the effects of '-Werror' when using the AnalysisConsumer.
-  CI.getPreprocessor().getDiagnostics().setWarningsAsErrors(false);
-
   AnalyzerOptions &analyzerOpts = CI.getAnalyzerOpts();
+  const bool SourceRecovery =
+      analyzerOpts.Config.lookup("cx-tolerate-source-errors") == "true";
+  // The recovery frontend uses the caller's diagnostics to validate each
+  // candidate parse. Keep their original severity in that mode.
+  if (!SourceRecovery)
+    CI.getPreprocessor().getDiagnostics().setWarningsAsErrors(false);
+
   bool hasModelPath = analyzerOpts.Config.count("model-path") > 0;
+  std::string Output = CI.getFrontendOpts().OutputFile;
+  // The compiler driver removes its result files on a nonzero exit, even
+  // when the analyzer ran and flushed its findings. This private destination
+  // is owned by the caller, which validates the exit code and completion.
+  if (SourceRecovery) {
+    std::string Staged;
+    auto Encoded = analyzerOpts.Config.find("cx-source-sarif-hex");
+    if (Encoded != analyzerOpts.Config.end() &&
+        llvm::tryGetFromHex(Encoded->second, Staged) && !Staged.empty())
+      Output = std::move(Staged);
+  }
 
   return std::make_unique<AnalysisConsumer>(
-      CI, CI.getFrontendOpts().OutputFile, analyzerOpts,
-      CI.getFrontendOpts().Plugins,
+      CI, Output, analyzerOpts, CI.getFrontendOpts().Plugins,
       hasModelPath ? std::make_unique<ModelInjector>(CI) : nullptr);
 }

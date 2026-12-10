@@ -1143,11 +1143,36 @@ static bool ParseAnalyzerArgs(AnalyzerOptions &Opts, ArgList &Args,
                      diag::err_analyzer_config_no_value) << configVal;
         break;
       }
-      if (val.contains('=')) {
+      // The SDK passes base64-encoded artifact paths in these two checker
+      // options. Only the standard trailing padding is valid there.
+      const bool KBPath = key == "cx.KB:ConfigB64" || key == "cx.KB:InlineB64";
+      const auto Padding = val.size() - val.rtrim('=').size();
+      if (val.contains('=') &&
+          (!KBPath || Padding > 2 || val.drop_back(Padding).contains('='))) {
         Diags.Report(SourceLocation(),
                      diag::err_analyzer_config_multiple_values)
           << configVal;
         break;
+      }
+
+      // This private driver option stays in Config so native checker plugins
+      // retain the existing AnalyzerOptions layout.
+      if (key == "cx-tolerate-source-errors") {
+        if (val == "true" || val == "false")
+          Opts.Config[key] = std::string(val);
+        else
+          Diags.Report(diag::err_analyzer_config_invalid_input)
+              << key << "a boolean";
+        continue;
+      }
+      if (key == "cx-source-sarif-hex") {
+        std::string Path;
+        if (llvm::tryGetFromHex(val, Path) && Path.find('\0') == std::string::npos)
+          Opts.Config[key] = val.str();
+        else
+          Diags.Report(diag::err_analyzer_config_invalid_input)
+              << key << "a hexadecimal path";
+        continue;
       }
 
       // TODO: Check checker options too, possibly in CheckerRegistry.
