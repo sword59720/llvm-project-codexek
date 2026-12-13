@@ -288,6 +288,14 @@ public:
       llvm::function_ref<int(SmallVectorImpl<const char *> &ArgV)>;
   CC1ToolFunc CC1Main = nullptr;
 
+  /// Integration callback available to a managed task which explicitly
+  /// requests integrated cc1 after its driver arguments are loaded.
+  CC1ToolFunc AvailableCC1Main = nullptr;
+
+  /// Let the clang executable configure its diagnostics before parsing the
+  /// expanded managed invocation.
+  llvm::function_ref<void(ArrayRef<const char *>)> ConfigureManagedDiagnostics;
+
 private:
   /// Raw target triple.
   std::string TargetTriple;

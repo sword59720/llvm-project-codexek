@@ -14,9 +14,10 @@ CUSTOM_ANALYSIS_BUILD_DIR=build-reldeb build-reldeb/bin/llvm-lit \
 
 `gen_config.py` 生成 shared/task fixture（含正确的 sha256）；各 `.c` 文件的
 RUN 行驱动 driver 与 `-cc1` 两条路径的正反用例。插件装载（`-load`/`-add-plugin`）
-与完整任务编排（compiler_arguments、输出路径）在产品 `codexek` 仓库的 e2e 中
-覆盖，这里不构造引擎外部的插件模块。
+在产品仓库的集成测试中覆盖。
+`managed_actions.py` 使用封装的 driver 入口验证四类动作、相对路径与编译参数顺序、
+分析预算覆盖、容错警告、独立恢复输出及任务摘要检查。
 
 协议语义备注：`--cx-analysis-config` 多次出现时按 clang `getLastArg` 惯例
 后者生效（last-wins）；driver 加载成功后向 cc1 转发该文件引用恰一次，checker
-序列由 cc1 从文件应用，插件/分析器设置由 driver 有界渲染。
+序列、插件和分析器设置均由 cc1 在执行前加载。

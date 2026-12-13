@@ -378,14 +378,24 @@ int clang_main(int Argc, char **Argv, const llvm::ToolContext &ToolContext) {
                                 &VFS](SmallVectorImpl<const char *> &ArgV) {
     return ExecuteCC1Tool(ArgV, ToolContext, VFS);
   };
-  if (!UseNewCC1Process) {
+  TheDriver.AvailableCC1Main = ExecuteCC1WithContext;
+  auto ConfigureManagedDiagnostics = [&](ArrayRef<const char *> ExpandedArgs) {
+    auto Effective = CreateAndPopulateDiagOpts(ExpandedArgs);
+    Effective->DiagnosticSuppressionMappingsFile.clear();
+    *DiagOpts = std::move(*Effective);
+    ProcessWarningOptions(Diags, *DiagOpts, *VFS, /*ReportDiags=*/false);
+  };
+  TheDriver.ConfigureManagedDiagnostics = ConfigureManagedDiagnostics;
+  if (!UseNewCC1Process)
     TheDriver.CC1Main = ExecuteCC1WithContext;
+
+  std::unique_ptr<Compilation> C(TheDriver.BuildCompilation(Args));
+
+  if (TheDriver.CC1Main) {
     // Ensure the CC1Command actually catches cc1 crashes
     llvm::CrashRecoveryContext::Enable(
         /*NeedsPOSIXUtilitySignalHandling=*/true);
   }
-
-  std::unique_ptr<Compilation> C(TheDriver.BuildCompilation(Args));
 
   Driver::ReproLevel ReproLevel = Driver::ReproLevel::OnCrash;
   if (Arg *A = C->getArgs().getLastArg(options::OPT_gen_reproducer_eq)) {
@@ -455,7 +465,7 @@ int clang_main(int Argc, char **Argv, const llvm::ToolContext &ToolContext) {
                                                   *C, *FailingCommand))
     Res = 1;
 
-  if (!UseNewCC1Process && IsCrash) {
+  if (TheDriver.CC1Main && IsCrash) {
     // When crashing in -fintegrated-cc1 mode, bury the timer pointers, because
     // the internal linked list might point to already released stack frames.
     llvm::BuryPointer(llvm::TimerGroup::acquireTimerGlobals());

@@ -990,10 +990,11 @@ ento::CreateAnalysisConsumer(CompilerInstance &CI) {
   // when the analyzer ran and flushed its findings. This private destination
   // is owned by the caller, which validates the exit code and completion.
   if (SourceRecovery) {
-    std::string Staged;
+    std::string Staged = analyzerOpts.Config.lookup("cx-source-sarif-path");
     auto Encoded = analyzerOpts.Config.find("cx-source-sarif-hex");
-    if (Encoded != analyzerOpts.Config.end() &&
-        llvm::tryGetFromHex(Encoded->second, Staged) && !Staged.empty())
+    if (Staged.empty() && Encoded != analyzerOpts.Config.end())
+      llvm::tryGetFromHex(Encoded->second, Staged);
+    if (!Staged.empty())
       Output = std::move(Staged);
   }
 

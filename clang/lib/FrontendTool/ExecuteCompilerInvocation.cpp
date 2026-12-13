@@ -251,6 +251,8 @@ bool ExecuteCompilerInvocation(CompilerInstance *Clang) {
     return true;
   }
 
+  if (!Clang->getInvocation().applyCxAnalysisConfig(Clang->getDiagnostics()))
+    return false;
   Clang->LoadRequestedPlugins();
 
   // Honor -mllvm.

@@ -64,6 +64,7 @@ config.substitutions.append(
     )
 )
 config.substitutions.append(("%clang_cx", clang))
+config.substitutions.append(("%cx_python", sys.executable))
 config.substitutions.append(
     ("%gen_config", sys.executable + " " + os.path.join(here, "gen_config.py"))
 )

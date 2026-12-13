@@ -59,6 +59,7 @@
 #include "clang/Config/config.h"
 #include "clang/Driver/Action.h"
 #include "clang/Driver/CommonArgs.h"
+#include "clang/CxAnalysisConfig/CxAnalysisConfig.h"
 #include "clang/Driver/Compilation.h"
 #include "clang/Driver/InputInfo.h"
 #include "clang/Driver/Job.h"
@@ -1525,6 +1526,46 @@ Compilation *Driver::BuildCompilation(ArrayRef<const char *> ArgList) {
   bool ContainsError;
   CLOptions = std::make_unique<InputArgList>(
       ParseArgStrings(ArgList.slice(1), /*UseDriverMode=*/true, ContainsError));
+
+  if (const Arg *Config = CLOptions->getLastArg(options::OPT_cx_analysis_config);
+      Config && !ContainsError) {
+    auto Loaded = cxconfig::loadAnalysisConfig(Config->getValue(), getVFS());
+    if (!Loaded) {
+      Diag(diag::err_drv_cx_analysis_config) << llvm::toString(Loaded.takeError());
+      ContainsError = true;
+    } else if (const auto &Task = Loaded->Task; Task.DriverManaged) {
+      SmallVector<const char *, 32> Arguments(ArgList);
+      Arguments.push_back("-working-directory");
+      Arguments.push_back(Saver.save(Task.Cwd).data());
+      for (const auto &Argument : Task.CompilerArguments)
+        Arguments.push_back(Saver.save(Argument).data());
+      if (Task.Action == "analyze")
+        Arguments.push_back("--analyze");
+      else if (Task.Action == "syntax_only")
+        Arguments.push_back("-fsyntax-only");
+      else if (Task.Action == "preprocess")
+        Arguments.push_back("-E");
+      else
+        Arguments.append({"-emit-ast", "-c"});
+      if (Task.Action != "syntax_only") {
+        Arguments.push_back("-o");
+        Arguments.push_back(Saver.save(Task.OutputPath).data());
+      }
+      Arguments.push_back(Saver.save(Task.Source).data());
+      if (ConfigureManagedDiagnostics)
+        ConfigureManagedDiagnostics(Arguments);
+      CLOptions = std::make_unique<InputArgList>(
+          ParseArgStrings(ArrayRef(Arguments).drop_front(),
+                          /*UseDriverMode=*/true, ContainsError));
+      if (const Arg *Mode = CLOptions->getLastArg(options::OPT_fintegrated_cc1,
+                                                 options::OPT_fno_integrated_cc1)) {
+        if (Mode->getOption().matches(options::OPT_fno_integrated_cc1))
+          CC1Main = nullptr;
+        else if (AvailableCC1Main)
+          CC1Main = AvailableCC1Main;
+      }
+    }
+  }
 
   // Try parsing configuration file.
   if (!ContainsError)

@@ -435,14 +435,17 @@ public:
     Loaded = true;
     auto &Options = C.getAnalysisManager().getAnalyzerOptions();
     if (Options.Config.lookup("cx.KB:NativeMemory") != "true") return;
-    auto Encoded = Options.Config.lookup("cx.KB:ConfigB64");
-    while (Encoded.size()%4) Encoded += '=';
-    std::vector<char> Decoded;
-    if (auto Error = llvm::decodeBase64(Encoded, Decoded)) {
-      event("degraded", nullptr, llvm::toString(std::move(Error))); return;
+    auto Path = Options.Config.lookup("cx-kb-model-path");
+    if (Path.empty()) {
+      auto Encoded = Options.Config.lookup("cx.KB:ConfigB64");
+      while (Encoded.size()%4) Encoded += '=';
+      std::vector<char> Decoded;
+      if (auto Error = llvm::decodeBase64(Encoded, Decoded)) {
+        event("degraded", nullptr, llvm::toString(std::move(Error))); return;
+      }
+      Path.assign(Decoded.begin(), Decoded.end());
     }
-    auto Buffer = C.getSourceManager().getFileManager().getBufferForFile(
-        StringRef(Decoded.data(), Decoded.size()));
+    auto Buffer = C.getSourceManager().getFileManager().getBufferForFile(Path);
     if (!Buffer || (*Buffer)->getBufferSize()>64*1024*1024) {
       event("degraded", nullptr, "cannot read KB memory snapshot"); return;
     }

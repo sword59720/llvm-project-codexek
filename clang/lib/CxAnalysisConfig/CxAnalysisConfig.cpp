@@ -22,8 +22,10 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
+#include "llvm/Support/Path.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -453,6 +455,8 @@ Error readOptUint64(const Node &N, const Twine &Path,
   uint64_t Val = 0;
   if (Error E = readUint64(N, Path, Val))
     return E;
+  if (Val > std::numeric_limits<unsigned>::max())
+    return fail(Path + ": exceeds the analyzer unsigned range");
   Out = Val;
   return Error::success();
 }
@@ -556,7 +560,7 @@ Error parsePluginArray(const Node &N, const Twine &Path,
     std::string EP = (Path + "[" + Twine(I) + "]").str();
     if (Error E = requireObject(Entry, EP))
       return E;
-    static constexpr StringRef Allowed[] = {"id", "library", "action"};
+    static constexpr StringRef Allowed[] = {"id", "library", "action", "primary"};
     if (Error E = rejectUnknownFields(Entry, EP, Allowed))
       return E;
     const Node *Id = getField(Entry, "id");
@@ -575,6 +579,11 @@ Error parsePluginArray(const Node &N, const Twine &Path,
         return E;
       Plugin.HasAction = true;
     }
+    if (const Node *Primary = getField(Entry, "primary"))
+      if (Error E = readBool(*Primary, EP + ".primary", Plugin.Primary))
+        return E;
+    if (Plugin.Primary && !Plugin.HasAction)
+      return fail(EP + ": primary plugin requires an action");
     Out.push_back(std::move(Plugin));
   }
   return Error::success();
@@ -675,16 +684,23 @@ Error parsePluginSettings(const Node &N, const Twine &Path, TaskConfig &Out) {
   // every value must be a string, and both orders are preserved.
   for (const auto &Entry : N.Obj) {
     std::string EP = (Path + "[" + Entry.first + "]").str();
-    if (Error E = requireObject(Entry.second, EP))
-      return E;
     PluginArguments Args;
-    Args.reserve(Entry.second.Obj.size());
-    for (const auto &KV : Entry.second.Obj) {
-      std::string KP = EP + "[" + KV.first + "]";
-      std::string Val;
-      if (Error E = readString(KV.second, KP, Val))
+    if (Entry.second.K == Node::Kind::Array) {
+      for (const Node &Argument : Entry.second.Arr) {
+        std::string Value;
+        if (Error E = readString(Argument, EP, Value))
+          return E;
+        Args.push_back(std::move(Value));
+      }
+    } else {
+      if (Error E = requireObject(Entry.second, EP))
         return E;
-      Args.emplace_back(KV.first, std::move(Val));
+      for (const auto &KV : Entry.second.Obj) {
+        std::string Value;
+        if (Error E = readString(KV.second, EP + "[" + KV.first + "]", Value))
+          return E;
+        Args.push_back(KV.first + "=" + Value);
+      }
     }
     Out.PluginSettings.emplace_back(Entry.first, std::move(Args));
   }
@@ -697,7 +713,8 @@ Expected<TaskConfig> mapTaskConfig(const Node &Root) {
     return E;
   static constexpr StringRef Allowed[] = {
       "schema_version", "shared", "action", "cwd", "source",
-      "compiler_arguments", "analyzer", "plugin_settings", "ctu", "output"};
+      "compiler_arguments", "driver_managed", "analyzer", "analyzer_options",
+      "plugin_settings", "ctu", "kb", "output"};
   if (Error E = rejectUnknownFields(Root, Path, Allowed))
     return E;
   if (Error E = parseSchemaVersion(Root, Path))
@@ -767,6 +784,37 @@ Expected<TaskConfig> mapTaskConfig(const Node &Root) {
     if (Error E = parseTaskAnalyzer(*An, Path + ".analyzer", Out.Analyzer))
       return E;
 
+  if (const Node *V = getField(Root, "driver_managed"))
+    if (Error E = readBool(*V, Path + ".driver_managed", Out.DriverManaged))
+      return E;
+  if (Out.DriverManaged)
+    for (StringRef Arg : Out.CompilerArguments)
+      if (Arg == "--cx-analysis-config" || Arg.starts_with("--cx-analysis-config="))
+        return fail(Path + ".compiler_arguments cannot supply another analysis configuration");
+  if (const Node *Options = getField(Root, "analyzer_options")) {
+    if (Error E = requireObject(*Options, Path + ".analyzer_options"))
+      return E;
+    for (const auto &KV : Options->Obj) {
+      std::string Value;
+      if (Error E = readNonEmptyString(KV.second, Path + ".analyzer_options." + KV.first, Value))
+        return E;
+      Out.AnalyzerOptions.emplace_back(KV.first, std::move(Value));
+    }
+  }
+  if (const Node *KB = getField(Root, "kb")) {
+    if (Error E = requireObject(*KB, Path + ".kb"))
+      return E;
+    static constexpr StringRef Allowed[] = {"model", "inline_model"};
+    if (Error E = rejectUnknownFields(*KB, Path + ".kb", Allowed))
+      return E;
+    if (const Node *V = getField(*KB, "model"))
+      if (Error E = readAbsolutePath(*V, Path + ".kb.model", Out.KbModel))
+        return E;
+    if (const Node *V = getField(*KB, "inline_model"))
+      if (Error E = readAbsolutePath(*V, Path + ".kb.inline_model", Out.KbInlineModel))
+        return E;
+  }
+
   if (const Node *PS = getField(Root, "plugin_settings"))
     if (Error E = parsePluginSettings(*PS, Path + ".plugin_settings", Out))
       return E;
@@ -775,7 +823,8 @@ Expected<TaskConfig> mapTaskConfig(const Node &Root) {
     std::string CPath = (Path + ".ctu").str();
     if (Error E = requireObject(*Ctu, CPath))
       return E;
-    static constexpr StringRef CtuAllowed[] = {"enabled"};
+    static constexpr StringRef CtuAllowed[] = {"enabled", "directory", "index", "closure",
+                                                 "import_limit", "cpp_import_limit"};
     if (Error E = rejectUnknownFields(*Ctu, CPath, CtuAllowed))
       return E;
     const Node *Enabled = getField(*Ctu, "enabled");
@@ -785,6 +834,26 @@ Expected<TaskConfig> mapTaskConfig(const Node &Root) {
     if (Error E = readBool(*Enabled, CPath + ".enabled", Val))
       return E;
     Out.CtuEnabled = Val;
+    if (const Node *V = getField(*Ctu, "directory"))
+      if (Error E = readAbsolutePath(*V, CPath + ".directory", Out.CtuDirectory))
+        return E;
+    if (const Node *V = getField(*Ctu, "index"))
+      if (Error E = readNonEmptyString(*V, CPath + ".index", Out.CtuIndex))
+        return E;
+    if (const Node *V = getField(*Ctu, "closure"))
+      if (Error E = readAbsolutePath(*V, CPath + ".closure", Out.CtuClosure))
+        return E;
+    if (const Node *V = getField(*Ctu, "import_limit"))
+      if (Error E = readOptUint64(*V, CPath + ".import_limit", Out.CtuImportLimit))
+        return E;
+    if (const Node *V = getField(*Ctu, "cpp_import_limit"))
+      if (Error E = readOptUint64(*V, CPath + ".cpp_import_limit", Out.CtuCppImportLimit))
+        return E;
+    if (Out.DriverManaged && (Val != (!Out.CtuDirectory.empty() && !Out.CtuIndex.empty()) ||
+        (!Val && (!Out.CtuDirectory.empty() || !Out.CtuIndex.empty() ||
+                  !Out.CtuClosure.empty() || Out.CtuImportLimit || Out.CtuCppImportLimit))))
+      return fail(CPath + ": enabled CTU requires a directory and index");
+
   }
 
   const Node *Output = getField(Root, "output");
@@ -793,7 +862,7 @@ Expected<TaskConfig> mapTaskConfig(const Node &Root) {
   std::string OPath = (Path + ".output").str();
   if (Error E = requireObject(*Output, OPath))
     return E;
-  static constexpr StringRef OutputAllowed[] = {"format", "path"};
+  static constexpr StringRef OutputAllowed[] = {"format", "path", "recovery_path"};
   if (Error E = rejectUnknownFields(*Output, OPath, OutputAllowed))
     return E;
   const Node *Format = getField(*Output, "format");
@@ -810,12 +879,23 @@ Expected<TaskConfig> mapTaskConfig(const Node &Root) {
   static constexpr StringRef OutputFormats[] = {
       "html",           "html-single-file", "plist", "plist-multi-file",
       "plist-html",     "sarif",            "sarif-html", "text",
-      "text-minimal"};
+      "text-minimal", "preprocessed", "ast", "none"};
   if (!llvm::is_contained(OutputFormats, Out.OutputFormat))
     return fail(OPath + ": unknown output format '" + Out.OutputFormat +
                 "' (offset " + Twine(Format->Off) + ")");
   if (Error E = readAbsolutePath(*OFile, OPath + ".path", Out.OutputPath))
     return E;
+
+  if (const Node *V = getField(*Output, "recovery_path"))
+    if (Error E = readAbsolutePath(*V, OPath + ".recovery_path", Out.RecoveryOutput))
+      return E;
+  if (Out.DriverManaged &&
+      ((Out.Action == "syntax_only") != (Out.OutputFormat == "none") ||
+       (Out.Action == "preprocess") != (Out.OutputFormat == "preprocessed") ||
+       (Out.Action == "emit_ast") != (Out.OutputFormat == "ast") ||
+       (!Out.RecoveryOutput.empty() &&
+        (Out.Action != "analyze" || !Out.Analyzer.TolerateSourceErrors.value_or(false)))))
+    return fail(OPath + ": format or recovery_path is inconsistent with the action");
 
   return std::move(Out);
 }
@@ -885,6 +965,14 @@ loadAnalysisConfig(std::unique_ptr<llvm::MemoryBuffer> TaskBuffer,
   if (!Task)
     return fail("cannot parse task config '" + TaskName + "': " +
                 toString(Task.takeError()));
+  const auto Filename = sys::path::filename(TaskName);
+  if (Task->DriverManaged || (Filename.starts_with("task-") && Filename.ends_with(".json"))) {
+    SHA256 Hasher;
+    Hasher.update(TaskBuffer->getBuffer());
+    std::string Expected = "task-" + toHex(Hasher.final(), /*LowerCase=*/true) + ".json";
+    if (Filename != Expected)
+      return fail("task config '" + TaskName + "' digest does not match its filename");
+  }
   return loadSharedConfig(std::move(*Task), TaskName, VFS);
 }
 

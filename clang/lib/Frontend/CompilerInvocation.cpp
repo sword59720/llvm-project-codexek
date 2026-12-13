@@ -1044,6 +1044,103 @@ static bool ParseSSAFArgs(ssaf::SSAFOptions &Opts, ArgList &Args,
   return Diags.getNumErrors() == NumErrorsBefore;
 }
 
+bool CompilerInvocation::applyCxAnalysisConfig(DiagnosticsEngine &Diags) {
+  auto &Opts = getAnalyzerOpts();
+  if (Opts.CxAnalysisConfigPath.empty())
+    return true;
+  llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> VFS;
+  {
+    auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
+    VFS = llvm::vfs::getRealFileSystem();
+  }
+  auto Config = cxconfig::loadAnalysisConfig(Opts.CxAnalysisConfigPath, *VFS);
+  if (!Config) {
+    Diags.Report(diag::err_drv_cx_analysis_config)
+        << llvm::toString(Config.takeError());
+    return false;
+  }
+
+  const auto &Task = Config->Task;
+  const auto &Shared = Config->Shared;
+  auto &Frontend = getFrontendOpts();
+  if (Task.DriverManaged &&
+      (Task.Action == "analyze") != (Frontend.ProgramAction == frontend::RunAnalysis)) {
+    Diags.Report(diag::err_drv_cx_analysis_config)
+        << "task action does not match the cc1 analysis action";
+    return false;
+  }
+  for (const auto &Directive : Shared.Checkers)
+    Opts.CxConfigCheckers.emplace_back(Directive.Name, Directive.Enabled);
+
+  const unsigned ErrorsBefore = Diags.getNumErrors();
+  for (const auto &[Key, Value] : Task.AnalyzerOptions) {
+    if (!StringRef(Key).contains(':') && Opts.isUnknownAnalyzerConfig(Key))
+      Diags.Report(diag::err_drv_cx_analysis_config)
+          << ("unknown analyzer option '" + Key + "'");
+    else
+      Opts.Config[Key] = Value;
+  }
+  auto ApplyBool = [&](StringRef Key, std::optional<bool> Value) {
+    if (Value)
+      Opts.Config[Key] = *Value ? "true" : "false";
+  };
+  auto ApplyNumber = [&](StringRef Key, std::optional<uint64_t> Value) {
+    if (Value)
+      Opts.Config[Key] = std::to_string(*Value);
+  };
+  auto ApplyPath = [&](StringRef Key, const std::string &Path) {
+    if (!Path.empty())
+      Opts.Config[Key] = Path;
+  };
+  const auto &Overrides = Task.Analyzer;
+  const auto &Defaults = Shared.Analyzer;
+  if (auto Value = Overrides.AnalyzeHeaders ? Overrides.AnalyzeHeaders
+                                            : Defaults.AnalyzeHeaders)
+    Opts.AnalyzeAll = *Value;
+  ApplyNumber("max-nodes", Overrides.MaxNodes ? Overrides.MaxNodes : Defaults.MaxNodes);
+  ApplyBool("checker-error-recover", Overrides.CheckerErrorRecover ?
+            Overrides.CheckerErrorRecover : Defaults.CheckerErrorRecover);
+  ApplyBool("suppress-null-return-paths", Overrides.SuppressNullReturnPaths ?
+            Overrides.SuppressNullReturnPaths : Defaults.SuppressNullReturnPaths);
+  ApplyBool("cx-tolerate-source-errors", Overrides.TolerateSourceErrors);
+  ApplyBool("experimental-enable-naive-ctu-analysis", Task.CtuEnabled);
+  ApplyPath("ctu-dir", Task.CtuDirectory);
+  ApplyPath("ctu-index-name", Task.CtuIndex);
+  ApplyPath("ctu-link-closure", Task.CtuClosure);
+  ApplyNumber("ctu-import-threshold", Task.CtuImportLimit);
+  ApplyNumber("ctu-import-cpp-threshold", Task.CtuCppImportLimit);
+  ApplyPath("cx-kb-model-path", Task.KbModel);
+  ApplyPath("cx-kb-inline-path", Task.KbInlineModel);
+  ApplyPath("cx-source-sarif-path", Task.RecoveryOutput);
+  parseAnalyzerConfigs(Opts, &Diags);
+  if (Diags.getNumErrors() != ErrorsBefore) {
+    Diags.Report(diag::err_drv_cx_analysis_config)
+        << "invalid analyzer settings in the task configuration";
+    return false;
+  }
+
+  for (const auto &Plugin : Shared.Plugins) {
+    Frontend.Plugins.push_back(Plugin.Library);
+    if (Plugin.Primary) {
+      Frontend.ProgramAction = frontend::PluginAction;
+      Frontend.ActionName = Plugin.Action;
+    } else if (Plugin.HasAction)
+      Frontend.AddPluginActions.push_back(Plugin.Action);
+  }
+  for (const auto &[Action, Arguments] : Task.PluginSettings) {
+    auto &Destination = Frontend.PluginArgs[Action];
+    Destination.insert(Destination.end(), Arguments.begin(), Arguments.end());
+  }
+  if (Task.DriverManaged && Task.Action == "analyze") {
+    Opts.AnalysisDiagOpt = llvm::StringSwitch<AnalysisDiagClients>(Task.OutputFormat)
+#define ANALYSIS_DIAGNOSTICS(NAME, CMDFLAG, DESC, CREATFN) .Case(CMDFLAG, PD_##NAME)
+#include "clang/StaticAnalyzer/Core/Analyses.def"
+        .Default(NUM_ANALYSIS_DIAG_CLIENTS);
+    Frontend.OutputFile = Task.OutputPath;
+  }
+  return true;
+}
+
 static bool ParseAnalyzerArgs(AnalyzerOptions &Opts, ArgList &Args,
                               DiagnosticsEngine &Diags) {
   unsigned NumErrorsBefore = Diags.getNumErrors();
@@ -1135,46 +1232,10 @@ static bool ParseAnalyzerArgs(AnalyzerOptions &Opts, ArgList &Args,
                                             IsEnabled);
   }
 
-  // codexek: a standalone -cc1 invocation with --cx-analysis-config loads the
-  // task configuration and the shared configuration it references (bytes
-  // digest-checked). Only the checker selection is consumed here: the driver
-  // path renders the plugin, analyzer and task settings of the same file into
-  // -cc1 arguments, so a standalone -cc1 keeps its command-line settings and
-  // reports configuration faults explicitly.
   Opts.CxConfigCheckers.clear();
   Opts.CxAnalysisConfigPath.clear();
-  if (const Arg *CxArg = Args.getLastArg(OPT_cx_analysis_config)) {
-    CxArg->claim();
-    Opts.CxAnalysisConfigPath = CxArg->getValue();
-    // The IO sandbox is enabled for -cc1 invocations: config bytes must be
-    // read through a vfs::FileSystem instead of raw MemoryBuffer::getFile,
-    // and even fetching the real filesystem is gated raw IO. Use the same
-    // scopedDisable convention as cc1_main's VFS setup; the open/read calls
-    // themselves bypass the sandbox inside the vfs layer (both here and for
-    // the shared file loaded by loadAnalysisConfig below).
-    llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> CxVFS;
-    {
-      auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
-      CxVFS = llvm::vfs::getRealFileSystem();
-    }
-    llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> Buffer =
-        CxVFS->getBufferForFile(CxArg->getValue());
-    if (!Buffer) {
-      Diags.Report(diag::err_drv_cx_analysis_config)
-          << (std::string("cannot read '") + CxArg->getValue() + "': " +
-              Buffer.getError().message());
-    } else {
-      auto Result = clang::cxconfig::loadAnalysisConfig(std::move(*Buffer),
-                                                        *CxVFS);
-      if (llvm::Error E = Result.takeError())
-        Diags.Report(diag::err_drv_cx_analysis_config)
-            << llvm::toString(std::move(E));
-      else
-        for (const auto &Directive : Result->Shared.Checkers)
-          Opts.CxConfigCheckers.emplace_back(Directive.Name,
-                                             Directive.Enabled);
-    }
-  }
+  if (const Arg *Config = Args.getLastArg(OPT_cx_analysis_config))
+    Opts.CxAnalysisConfigPath = Config->getValue();
 
   // Go through the analyzer configuration options.
   for (const auto *A : Args.filtered(OPT_analyzer_config)) {

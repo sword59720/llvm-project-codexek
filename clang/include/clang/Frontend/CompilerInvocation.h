@@ -308,6 +308,9 @@ public:
   /// \param [out] Res - The resulting invocation.
   /// \param [in] CommandLineArgs - Array of argument strings, this must not
   /// contain "-cc1".
+  // Apply the private task settings before loading plugins and executing cc1.
+  bool applyCxAnalysisConfig(DiagnosticsEngine &Diags);
+
   static bool CreateFromArgs(CompilerInvocation &Res,
                              ArrayRef<const char *> CommandLineArgs,
                              DiagnosticsEngine &Diags,

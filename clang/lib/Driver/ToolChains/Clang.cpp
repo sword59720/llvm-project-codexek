@@ -3570,75 +3570,28 @@ static void RenderAnalyzerOptions(const ArgList &Args, ArgStringList &CmdArgs,
     CmdArgs.push_back("-analyzer-checker=nullability.NullReturnedFromNonnull");
   }
 
-  // codexek: apply the analysis run configuration after the language/target
-  // defaults above. The frozen checker sequence is consumed by -cc1 from the
-  // forwarded configuration file (--cx-analysis-config), so it is not
-  // rendered here. Bounded settings — plugin modules and task-overridden
-  // analyzer values — are still rendered directly; full cc1-side consumption
-  // of these fields lands with the product orchestration migration.
-  if (CxConfig) {
-    for (const cxconfig::PluginSpec &Plugin : CxConfig->Shared.Plugins) {
-      CmdArgs.push_back("-load");
-      CmdArgs.push_back(Args.MakeArgString(Plugin.Library));
-      if (Plugin.HasAction) {
-        CmdArgs.push_back("-add-plugin");
-        CmdArgs.push_back(Args.MakeArgString(Plugin.Action));
-      }
-    }
-    const cxconfig::SharedAnalyzerSettings &SharedAn =
-        CxConfig->Shared.Analyzer;
-    const cxconfig::TaskAnalyzerSettings &TaskAn = CxConfig->Task.Analyzer;
-    std::optional<bool> AnalyzeHeaders =
-        TaskAn.AnalyzeHeaders ? TaskAn.AnalyzeHeaders : SharedAn.AnalyzeHeaders;
-    std::optional<uint64_t> MaxNodes =
-        TaskAn.MaxNodes ? TaskAn.MaxNodes : SharedAn.MaxNodes;
-    std::optional<bool> CheckerErrorRecover =
-        TaskAn.CheckerErrorRecover ? TaskAn.CheckerErrorRecover
-                                   : SharedAn.CheckerErrorRecover;
-    std::optional<bool> SuppressNullReturnPaths =
-        TaskAn.SuppressNullReturnPaths ? TaskAn.SuppressNullReturnPaths
-                                       : SharedAn.SuppressNullReturnPaths;
-    if (AnalyzeHeaders && *AnalyzeHeaders)
-      CmdArgs.push_back("-analyzer-opt-analyze-headers");
-    auto AddConfig = [&](const char *Key, const Twine &Value) {
-      CmdArgs.push_back("-analyzer-config");
-      CmdArgs.push_back(Args.MakeArgString(Twine(Key) + "=" + Value));
-    };
-    if (MaxNodes)
-      AddConfig("max-nodes", Twine(*MaxNodes));
-    if (CheckerErrorRecover)
-      AddConfig("checker-error-recover",
-                *CheckerErrorRecover ? "true" : "false");
-    if (SuppressNullReturnPaths)
-      AddConfig("suppress-null-return-paths",
-                *SuppressNullReturnPaths ? "true" : "false");
-    // Rendered so both consumers of the setting stay on the same value:
-    // the -w suppression below (driver diagnostics) and the analyzer-side
-    // source recovery in AnalysisConsumer (legacy cx-tolerate-source-errors
-    // convention, whitelisted by ParseAnalyzerArgs).
-    if (TaskAn.TolerateSourceErrors)
-      AddConfig("cx-tolerate-source-errors",
-                *TaskAn.TolerateSourceErrors ? "true" : "false");
+  // Managed jobs load the output format in cc1. Keep the historical driver
+  // default and flag precedence for ordinary and legacy invocations.
+  if (!CxConfig || !CxConfig->Task.DriverManaged) {
+    CmdArgs.push_back("-analyzer-output");
+    if (Arg *A = Args.getLastArg(options::OPT__analyzer_output))
+      CmdArgs.push_back(A->getValue());
+    else if (CxConfig && !CxConfig->Task.OutputFormat.empty())
+      CmdArgs.push_back(Args.MakeArgString(CxConfig->Task.OutputFormat));
+    else
+      CmdArgs.push_back("plist");
   }
-
-  // Set the output format. The default is plist, for (lame) historical reasons.
-  CmdArgs.push_back("-analyzer-output");
-  if (Arg *A = Args.getLastArg(options::OPT__analyzer_output))
-    CmdArgs.push_back(A->getValue());
-  else if (CxConfig && !CxConfig->Task.OutputFormat.empty())
-    CmdArgs.push_back(Args.MakeArgString(CxConfig->Task.OutputFormat));
-  else
-    CmdArgs.push_back("plist");
 
   // Disable the presentation of standard compiler warnings when using
   // --analyze.  We only want to show static analyzer diagnostics or frontend
   // errors. The configuration's tolerate_source_errors participates in the
   // same decision as the legacy -Xclang cx-tolerate-source-errors convention;
   // the analyzer-side consumer (AnalysisConsumer source recovery) is fed via
-  // the rendered -analyzer-config cx-tolerate-source-errors above.
+  // the same configuration in CompilerInvocation.
   const bool SourceRecovery =
-      (CxConfig && CxConfig->Task.Analyzer.TolerateSourceErrors &&
-       *CxConfig->Task.Analyzer.TolerateSourceErrors) ||
+      CxConfig && CxConfig->Task.Analyzer.TolerateSourceErrors
+          ? *CxConfig->Task.Analyzer.TolerateSourceErrors
+          :
       llvm::any_of(Args.filtered(options::OPT_Xclang), [](const Arg *A) {
         StringRef Value(A->getValue());
         return Value == "cx-tolerate-source-errors=true" ||
@@ -5877,22 +5830,26 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   // digest-checked file and applies the frozen checker sequence itself;
   // per-checker directives never cross the driver->cc1 process boundary.
   std::optional<cxconfig::AnalysisConfig> CxConfig;
-  if (isa<AnalyzeJobAction>(JA)) {
-    const Arg *CxArg = Args.getLastArg(options::OPT_cx_analysis_config);
-    if (CxArg) {
-      auto Result =
-          cxconfig::loadAnalysisConfig(CxArg->getValue(), D.getVFS());
-      if (llvm::Error E = Result.takeError())
-        D.Diag(diag::err_drv_cx_analysis_config) << toString(std::move(E));
-      else {
+  if (const Arg *CxArg = Args.getLastArg(options::OPT_cx_analysis_config)) {
+    auto Result = cxconfig::loadAnalysisConfig(CxArg->getValue(), D.getVFS());
+    if (llvm::Error E = Result.takeError())
+      D.Diag(diag::err_drv_cx_analysis_config) << toString(std::move(E));
+    else {
+      const auto &Task = Result->Task;
+      const bool Applies = Task.Action == "analyze" ? isa<AnalyzeJobAction>(JA)
+          : Task.Action == "preprocess" ? isa<PreprocessJobAction>(JA)
+          : Task.Action == "syntax_only" ? JA.getType() == types::TY_Nothing
+                                         : JA.getType() == types::TY_AST;
+      if (Applies) {
         CxConfig = std::move(*Result);
-        CmdArgs.push_back(Args.MakeArgString("--cx-analysis-config"));
+        CmdArgs.push_back("--cx-analysis-config");
         CmdArgs.push_back(Args.MakeArgString(CxArg->getValue()));
       }
     }
+  }
+  if (isa<AnalyzeJobAction>(JA))
     RenderAnalyzerOptions(Args, CmdArgs, Triple, Input,
                           CxConfig ? &*CxConfig : nullptr);
-  }
 
   if (isa<AnalyzeJobAction>(JA) ||
       (isa<PreprocessJobAction>(JA) && Args.hasArg(options::OPT__analyze)))

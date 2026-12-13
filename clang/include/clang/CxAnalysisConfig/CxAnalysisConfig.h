@@ -57,6 +57,7 @@ struct PluginSpec {
   std::string Library;
   std::string Action;
   bool HasAction = false;
+  bool Primary = false;
 };
 
 /// Analyzer settings shared by a whole run. Fields are optional: missing
@@ -84,9 +85,8 @@ struct TaskAnalyzerSettings {
   std::optional<bool> SuppressNullReturnPaths;
 };
 
-/// Ordered plugin arguments, e.g. {"out": "/abs/path"} rendered as
-/// `-plugin-arg-<entry> out=/abs/path` preserving this order.
-using PluginArguments = std::vector<std::pair<std::string, std::string>>;
+/// Arguments passed directly to the plugin in the order supplied by the task.
+using PluginArguments = std::vector<std::string>;
 
 struct TaskConfig {
   std::string SharedPath;
@@ -98,6 +98,11 @@ struct TaskConfig {
   TaskAnalyzerSettings Analyzer;
   std::vector<std::pair<std::string, PluginArguments>> PluginSettings;
   std::optional<bool> CtuEnabled;
+  std::string CtuDirectory, CtuIndex, CtuClosure;
+  std::optional<uint64_t> CtuImportLimit, CtuCppImportLimit;
+  std::string KbModel, KbInlineModel, RecoveryOutput;
+  std::vector<std::pair<std::string, std::string>> AnalyzerOptions;
+  bool DriverManaged = false;
   std::string OutputFormat;
   std::string OutputPath;
 };
@@ -118,9 +123,9 @@ llvm::Expected<SharedConfig> parseSharedConfig(llvm::StringRef Text);
 /// load or digest-check the referenced shared file.
 llvm::Expected<TaskConfig> parseTaskConfig(llvm::StringRef Text);
 
-/// Loads the task configuration from \p TaskPath, then loads its shared
-/// configuration and verifies that the bytes read match \p ExpectedSha256
-/// (when the task provides one; an empty task digest is an error).
+/// Loads the task configuration from \p TaskPath. Managed tasks are verified
+/// against the digest in their filename. The shared configuration is verified
+/// against the digest in the task's shared reference.
 llvm::Expected<AnalysisConfig>
 loadAnalysisConfig(llvm::StringRef TaskPath, llvm::vfs::FileSystem &VFS);
 
