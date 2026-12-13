@@ -120,6 +120,13 @@ module Clang_Driver {
 module Clang_Edit { requires cplusplus umbrella "clang/Edit" module * { export * } }
 module Clang_Format { requires cplusplus umbrella "clang/Format" module * { export * } }
 
+module Clang_CxAnalysisConfig {
+  requires cplusplus
+  umbrella "clang/CxAnalysisConfig"
+
+  module * { export * }
+}
+
 module Clang_Frontend {
   requires cplusplus
   umbrella "clang/Frontend"

@@ -166,8 +166,12 @@ CheckerRegistry::CheckerRegistry(
   resolveCheckerAndPackageOptions();
 
   // Parse '-analyzer-checker' and '-analyzer-disable-checker' options from the
-  // command line.
-  for (const std::pair<std::string, bool> &Opt : AnOpts.CheckersAndPackages) {
+  // command line, then the codexek configuration sequence loaded from
+  // --cx-analysis-config (command line first, product sequence afterwards;
+  // both validate names here).
+  for (const std::pair<std::string, bool> &Opt :
+       llvm::concat<const std::pair<std::string, bool>>(
+           AnOpts.CheckersAndPackages, AnOpts.CxConfigCheckers)) {
     CheckerInfoListRange CheckerForCmdLineArg =
         Data.getMutableCheckersForCmdLineArg(Opt.first);
 

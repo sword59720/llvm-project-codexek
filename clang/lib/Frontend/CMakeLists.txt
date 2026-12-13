@@ -52,6 +52,7 @@ add_clang_library(clangFrontend
   clangAPINotes
   clangAST
   clangBasic
+  clangCxAnalysisConfig
   clangOptions
   clangEdit
   clangLex

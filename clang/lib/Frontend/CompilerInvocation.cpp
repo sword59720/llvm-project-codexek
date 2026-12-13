@@ -27,6 +27,7 @@
 #include "clang/Basic/Version.h"
 #include "clang/Basic/XRayInstr.h"
 #include "clang/Config/config.h"
+#include "clang/CxAnalysisConfig/CxAnalysisConfig.h"
 #include "clang/Frontend/CommandLineSourceLoc.h"
 #include "clang/Frontend/DependencyOutputOptions.h"
 #include "clang/Frontend/FrontendOptions.h"
@@ -69,6 +70,7 @@
 #include "llvm/Support/ErrorOr.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/HashBuilder.h"
+#include "llvm/Support/IOSandbox.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
@@ -990,6 +992,12 @@ static void GenerateAnalyzerArgs(const AnalyzerOptions &Opts,
     GenerateArg(Consumer, Opt, CP.first);
   }
 
+  // codexek: the analysis run configuration has no marshalling info, so it
+  // must be re-emitted explicitly; otherwise the assertion-build cc1 argument
+  // round trip drops it and the second parse loses the configuration.
+  if (!Opts.CxAnalysisConfigPath.empty())
+    GenerateArg(Consumer, OPT_cx_analysis_config, Opts.CxAnalysisConfigPath);
+
   AnalyzerOptions ConfigOpts;
   parseAnalyzerConfigs(ConfigOpts, nullptr);
 
@@ -1125,6 +1133,47 @@ static bool ParseAnalyzerArgs(AnalyzerOptions &Opts, ArgList &Args,
     for (const StringRef &CheckerOrPackage : CheckersAndPackages)
       Opts.CheckersAndPackages.emplace_back(std::string(CheckerOrPackage),
                                             IsEnabled);
+  }
+
+  // codexek: a standalone -cc1 invocation with --cx-analysis-config loads the
+  // task configuration and the shared configuration it references (bytes
+  // digest-checked). Only the checker selection is consumed here: the driver
+  // path renders the plugin, analyzer and task settings of the same file into
+  // -cc1 arguments, so a standalone -cc1 keeps its command-line settings and
+  // reports configuration faults explicitly.
+  Opts.CxConfigCheckers.clear();
+  Opts.CxAnalysisConfigPath.clear();
+  if (const Arg *CxArg = Args.getLastArg(OPT_cx_analysis_config)) {
+    CxArg->claim();
+    Opts.CxAnalysisConfigPath = CxArg->getValue();
+    // The IO sandbox is enabled for -cc1 invocations: config bytes must be
+    // read through a vfs::FileSystem instead of raw MemoryBuffer::getFile,
+    // and even fetching the real filesystem is gated raw IO. Use the same
+    // scopedDisable convention as cc1_main's VFS setup; the open/read calls
+    // themselves bypass the sandbox inside the vfs layer (both here and for
+    // the shared file loaded by loadAnalysisConfig below).
+    llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> CxVFS;
+    {
+      auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
+      CxVFS = llvm::vfs::getRealFileSystem();
+    }
+    llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> Buffer =
+        CxVFS->getBufferForFile(CxArg->getValue());
+    if (!Buffer) {
+      Diags.Report(diag::err_drv_cx_analysis_config)
+          << (std::string("cannot read '") + CxArg->getValue() + "': " +
+              Buffer.getError().message());
+    } else {
+      auto Result = clang::cxconfig::loadAnalysisConfig(std::move(*Buffer),
+                                                        *CxVFS);
+      if (llvm::Error E = Result.takeError())
+        Diags.Report(diag::err_drv_cx_analysis_config)
+            << llvm::toString(std::move(E));
+      else
+        for (const auto &Directive : Result->Shared.Checkers)
+          Opts.CxConfigCheckers.emplace_back(Directive.Name,
+                                             Directive.Enabled);
+    }
   }
 
   // Go through the analyzer configuration options.

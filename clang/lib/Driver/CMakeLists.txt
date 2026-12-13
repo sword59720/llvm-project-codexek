@@ -109,6 +109,7 @@ add_clang_library(clangDriver
 
   LINK_LIBS
   clangBasic
+  clangCxAnalysisConfig
   clangDependencyScanning
   clangFrontend
   clangScalableStaticAnalysisAnalyses

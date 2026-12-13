@@ -8027,6 +8027,18 @@ def analyzer_werror : Flag<["-"], "analyzer-werror">,
 
 } // let Visibility = [CC1Option]
 
+// codexek private protocol: the analysis run configuration published by the
+// product. Carrying the frozen checker sequence, plugin modules and analyzer
+// settings as a file reference keeps large settings off the command line.
+// The task file references the shared file (path + sha256); see
+// clang/CxAnalysisConfig/CxAnalysisConfig.h for the schema.
+// Kept outside the CC1Option `let` scope above so the explicit ClangOption
+// visibility (driver-side --cx-analysis-config) is not overridden.
+def cx_analysis_config : Separate<["--"], "cx-analysis-config">,
+  HelpText<"codexek: load the analysis run configuration from <file>">,
+  Visibility<[ClangOption, CC1Option]>,
+  Flags<[NoXarchOption, HelpHidden]>;
+
 //===----------------------------------------------------------------------===//
 // Migrator Options
 //===----------------------------------------------------------------------===//
