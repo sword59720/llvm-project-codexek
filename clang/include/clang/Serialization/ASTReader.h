@@ -147,6 +147,10 @@ public:
     return false;
   }
 
+  /// Receives i386 register parameter options recorded by the writer.
+  virtual void ReadX86RegisterParameterOptions(
+      uint64_t Default, std::optional<bool> SoftFloat) {}
+
   /// Receives the target options.
   ///
   /// \returns true to indicate the target options are invalid, or false
@@ -295,6 +299,8 @@ public:
   bool ReadCodeGenOptions(const CodeGenOptions &CGOpts,
                           StringRef ModuleFilename, bool Complain,
                           bool AllowCompatibleDifferences) override;
+  void ReadX86RegisterParameterOptions(
+      uint64_t Default, std::optional<bool> SoftFloat) override;
   bool ReadTargetOptions(const TargetOptions &TargetOpts,
                          StringRef ModuleFilename, bool Complain,
                          bool AllowCompatibleDifferences) override;
@@ -1995,6 +2001,14 @@ public:
   static bool readASTFileControlBlock(
       StringRef Filename, FileManager &FileMgr, const ModuleCache &ModCache,
       const PCHContainerReader &PCHContainerRdr, bool FindModuleFileExtensions,
+      ASTReaderListener &Listener, bool ValidateDiagnosticOptions,
+      unsigned ClientLoadCapabilities = ARR_ConfigurationMismatch |
+                                        ARR_OutOfDate);
+
+  /// Read the control block from the AST bitstream bytes, after unwrapping any
+  /// PCH container. Filename is used for diagnostics and path resolution.
+  static bool readASTFileControlBlock(
+      StringRef Filename, StringRef Bytes, bool FindModuleFileExtensions,
       ASTReaderListener &Listener, bool ValidateDiagnosticOptions,
       unsigned ClientLoadCapabilities = ARR_ConfigurationMismatch |
                                         ARR_OutOfDate);

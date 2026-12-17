@@ -5,12 +5,15 @@ set(LLVM_LINK_COMPONENTS
 
 add_clang_library(clangCrossTU
   CrossTranslationUnit.cpp
+  SourceCTU.cpp
+  SourceCTUMetadata.cpp
 
   LINK_LIBS
   clangAST
   clangBasic
   clangDriver
   clangFrontend
+  clangSerialization
   clangUnifiedSymbolResolution
   )
 

@@ -227,6 +227,7 @@ class TypeSourceInfo;
     /// codeXek RF01-R: optional per-decl body-import veto (see
     /// setShouldImportFunctionBody). Empty = import every body.
     std::function<bool(const FunctionDecl *)> ShouldImportBody;
+    std::function<bool(const VarDecl *)> ShouldImportInitializer;
 
     ODRHandlingType ODRHandling;
 
@@ -331,6 +332,15 @@ class TypeSourceInfo;
     }
     bool shouldImportFunctionBody(const FunctionDecl *FD) const {
       return !ShouldImportBody || ShouldImportBody(FD);
+    }
+
+    /// A CTU consumer may withhold an initializer while keeping the declaration.
+    void setShouldImportVariableInitializer(
+        std::function<bool(const VarDecl *)> Should) {
+      ShouldImportInitializer = std::move(Should);
+    }
+    bool shouldImportVariableInitializer(const VarDecl *VD) const {
+      return !ShouldImportInitializer || ShouldImportInitializer(VD);
     }
 
     void setODRHandling(ODRHandlingType T) { ODRHandling = T; }

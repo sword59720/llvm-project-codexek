@@ -1670,6 +1670,12 @@ void ASTWriter::WriteControlBlock(Preprocessor &PP, StringRef isysroot) {
 #define VALUE_DEBUGOPT(Name, Bits, Default, Compatibility)
 #define ENUM_DEBUGOPT(Name, Type, Bits, Default, Compatibility)
 #include "clang/Basic/CodeGenOptions.def"
+  // Keep these optional trailing values separate from PCH option validation.
+  // Older readers ignore them. Older ASTs have no ABI evidence here.
+  if (PP.getTargetInfo().getTriple().getArch() == llvm::Triple::x86) {
+    Record.push_back(CGOpts.NumRegisterParameters);
+    Record.push_back(CGOpts.FloatABI == "soft");
+  }
   Stream.EmitRecord(CODEGEN_OPTIONS, Record);
 
   // Target options.

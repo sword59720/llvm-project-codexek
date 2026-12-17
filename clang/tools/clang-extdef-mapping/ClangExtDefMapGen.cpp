@@ -13,17 +13,26 @@
 
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/Mangle.h"
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/CrossTU/CrossTranslationUnit.h"
+#include "clang/CrossTU/SourceCTUMetadata.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/TextDiagnosticPrinter.h"
+#include "clang/Serialization/ASTReader.h"
 #include "clang/Tooling/CommonOptionsParser.h"
 #include "clang/Tooling/Tooling.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/TargetSelect.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/WithColor.h"
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -40,31 +49,47 @@ using namespace clang::tooling;
 static cl::OptionCategory
     ClangExtDefMapGenCategory("clang-extdef-mapping options");
 
+static cl::opt<bool> EmitMetadata(
+    "codexek-metadata",
+    cl::desc("Emit a structured codeXek definition map for one TU"),
+    cl::cat(ClangExtDefMapGenCategory));
+
 class MapExtDefNamesConsumer : public ASTConsumer {
 public:
-  MapExtDefNamesConsumer(ASTContext &Context,
-                         StringRef astFilePath = StringRef())
-      : Ctx(Context), SM(Context.getSourceManager()) {
-    CurrentFileName = astFilePath.str();
+  MapExtDefNamesConsumer(ASTContext &Context, X86RegisterParameters RegParm,
+                         StringRef AstFilePath = {}, StringRef AstDigest = {})
+      : Ctx(Context), SM(Context.getSourceManager()),
+        CurrentFileName(AstFilePath.str()), AstHash(AstDigest.str()),
+        RegParm(RegParm) {
+    if (EmitMetadata)
+      Names.emplace(Ctx);
   }
 
   ~MapExtDefNamesConsumer() {
-    // Flush results to standard output.
-    llvm::outs() << createCrossTUIndexString(Index);
+    if (!EmitMetadata)
+      llvm::outs() << createCrossTUIndexString(Index);
   }
 
   void HandleTranslationUnit(ASTContext &Context) override {
     handleDecl(Context.getTranslationUnitDecl());
+    if (EmitMetadata)
+      writeMetadata();
   }
 
 private:
   void handleDecl(const Decl *D);
   void addIfInMain(const DeclaratorDecl *DD, SourceLocation defStart);
+  void addMetadata(const DeclaratorDecl &DD, StringRef USR);
+  void writeMetadata();
 
   ASTContext &Ctx;
   SourceManager &SM;
   llvm::StringMap<std::string> Index;
   std::string CurrentFileName;
+  std::string AstHash;
+  X86RegisterParameters RegParm;
+  std::optional<ASTNameGenerator> Names;
+  std::map<std::string, llvm::json::Object> Metadata;
 };
 
 void MapExtDefNamesConsumer::handleDecl(const Decl *D) {
@@ -94,6 +119,12 @@ void MapExtDefNamesConsumer::addIfInMain(const DeclaratorDecl *DD,
     return;
   assert(!LookupName->empty() && "Lookup name should be non-empty.");
 
+  if (EmitMetadata) {
+    if (SM.isWrittenInMainFile(SM.getExpansionLoc(defStart)))
+      addMetadata(*DD, *LookupName);
+    return;
+  }
+
   if (CurrentFileName.empty()) {
     CurrentFileName = std::string(
         SM.getFileEntryForID(SM.getMainFileID())->tryGetRealPathName());
@@ -115,11 +146,37 @@ void MapExtDefNamesConsumer::addIfInMain(const DeclaratorDecl *DD,
   }
 }
 
+void MapExtDefNamesConsumer::addMetadata(const DeclaratorDecl &DD,
+                                        StringRef USR) {
+  auto Record = getSourceCTUDeclaration(DD, USR, *Names, /*IsDefinition=*/true);
+  if (!Record)
+    return;
+  auto [It, Inserted] = Metadata.try_emplace(USR.str(), std::move(*Record));
+  if (!Inserted)
+    It->second["compatibility_reason"] = "duplicate-definition-in-tu";
+}
+
+void MapExtDefNamesConsumer::writeMetadata() {
+  llvm::json::Array Definitions;
+  for (auto &Entry : Metadata)
+    Definitions.push_back(std::move(Entry.second));
+  llvm::json::Object Map{
+      {"schema_version", 2}, {"language", getSourceCTULanguage(Ctx)},
+      {"complete", !Ctx.getDiagnostics().hasErrorOccurred()},
+      {"abi", getSourceCTUABI(Ctx, RegParm)},
+      {"definitions", std::move(Definitions)}};
+  if (!AstHash.empty())
+    Map["ast_sha256"] = AstHash;
+  llvm::outs() << llvm::json::Value(std::move(Map)) << '\n';
+}
+
 class MapExtDefNamesAction : public ASTFrontendAction {
 protected:
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI,
                                                  llvm::StringRef) override {
-    return std::make_unique<MapExtDefNamesConsumer>(CI.getASTContext());
+    return std::make_unique<MapExtDefNamesConsumer>(
+        CI.getASTContext(),
+        getSourceCTURegisters(CI.getCodeGenOpts()));
   }
 };
 
@@ -151,7 +208,6 @@ GetDiagnosticsEngine(DiagnosticOptions &DiagOpts) {
 static CompilerInstance *CI = nullptr;
 
 static bool HandleAST(StringRef AstPath) {
-
   if (!CI)
     CI = new CompilerInstance();
 
@@ -159,23 +215,37 @@ static bool HandleAST(StringRef AstPath) {
   IntrusiveRefCntPtr<DiagnosticsEngine> DiagEngine =
       GetDiagnosticsEngine(*DiagOpts);
 
+  auto VFS = EmitMetadata ? llvm::vfs::getRealFileSystem()
+                          : CI->getVirtualFileSystemPtr();
   std::unique_ptr<ASTUnit> Unit = ASTUnit::LoadFromASTFile(
       AstPath, CI->getPCHContainerOperations()->getRawReader(),
-      ASTUnit::LoadASTOnly, CI->getVirtualFileSystemPtr(), DiagOpts, DiagEngine,
+      ASTUnit::LoadASTOnly, std::move(VFS), DiagOpts, DiagEngine,
       CI->getFileSystemOpts(), CI->getHeaderSearchOpts());
 
   if (!Unit)
     return false;
+
+  SerializedSourceCTUEvidence Evidence;
+  if (EmitMetadata) {
+    auto Loaded = getSerializedSourceCTUEvidence(*Unit, AstPath);
+    if (!Loaded) {
+      WithColor::error() << "cannot identify serialized AST bytes for "
+                         << AstPath << '\n';
+      return false;
+    }
+    Evidence = std::move(*Loaded);
+  }
 
   FileManager FM(CI->getFileSystemOpts());
   SmallString<128> AbsPath(AstPath);
   FM.makeAbsolutePath(AbsPath);
 
   MapExtDefNamesConsumer Consumer =
-      MapExtDefNamesConsumer(Unit->getASTContext(), AbsPath);
+      MapExtDefNamesConsumer(Unit->getASTContext(), Evidence.Registers, AbsPath,
+                             Evidence.Digest);
   Consumer.HandleTranslationUnit(Unit->getASTContext());
 
-  return true;
+  return !EmitMetadata || !DiagEngine->hasErrorOccurred();
 }
 
 static int HandleFiles(ArrayRef<std::string> SourceFiles,
@@ -196,6 +266,20 @@ static int HandleFiles(ArrayRef<std::string> SourceFiles,
   }
 
   if (!SourcesToBeParsed.empty()) {
+    if (EmitMetadata) {
+      auto Path = getAbsolutePath(*llvm::vfs::getRealFileSystem(),
+                                  SourcesToBeParsed.front());
+      if (!Path) {
+        llvm::WithColor::error() << llvm::toString(Path.takeError()) << '\n';
+        return 1;
+      }
+      if (compilations.getCompileCommands(*Path).size() != 1) {
+        llvm::WithColor::error()
+            << "--codexek-metadata expects exactly one compile command for "
+            << *Path << '\n';
+        return 1;
+      }
+    }
     ClangTool Tool(compilations, SourcesToBeParsed);
     return Tool.run(newFrontendActionFactory<MapExtDefNamesAction>().get());
   }
@@ -253,6 +337,10 @@ int main(int argc, const char **argv) {
     return 1;
   }
   CommonOptionsParser &OptionsParser = ExpectedParser.get();
+  if (EmitMetadata && OptionsParser.getSourcePathList().size() != 1) {
+    llvm::WithColor::error() << "--codexek-metadata expects exactly one TU\n";
+    return 1;
+  }
 
   llvm::InitializeAllTargetInfos();
   llvm::InitializeAllTargetMCs();

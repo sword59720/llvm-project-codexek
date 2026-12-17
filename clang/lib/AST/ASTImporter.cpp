@@ -2664,6 +2664,14 @@ Error ASTNodeImporter::ImportInitializer(VarDecl *From, VarDecl *To) {
   Expr *FromInit = From->getInit();
   if (!FromInit)
     return Error::success();
+  if (!Importer.shouldImportVariableInitializer(From)) {
+    // A withheld file-scope initializer must not leave a tentative or
+    // zero-initialized definition in the destination context.
+    if (To->isFileVarDecl() && !To->isStaticDataMember())
+      To->setStorageClass(SC_Extern);
+    To->setConstexpr(false);
+    return Error::success();
+  }
 
   ExpectedExpr ToInitOrErr = import(FromInit);
   if (!ToInitOrErr)
@@ -4801,7 +4809,7 @@ ExpectedDecl ASTNodeImporter::VisitVarDecl(VarDecl *D) {
   if (Error Err = ImportInitializer(D, ToVar))
     return std::move(Err);
 
-  if (D->isConstexpr())
+  if (D->isConstexpr() && (!D->getInit() || ToVar->getAnyInitializer()))
     ToVar->setConstexpr(true);
 
   addDeclToContexts(D, ToVar);

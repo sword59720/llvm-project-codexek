@@ -187,6 +187,12 @@ bool ChainedASTReaderListener::ReadCodeGenOptions(
                                     AllowCompatibleDifferences);
 }
 
+void ChainedASTReaderListener::ReadX86RegisterParameterOptions(
+    uint64_t Default, std::optional<bool> SoftFloat) {
+  First->ReadX86RegisterParameterOptions(Default, SoftFloat);
+  Second->ReadX86RegisterParameterOptions(Default, SoftFloat);
+}
+
 bool ChainedASTReaderListener::ReadTargetOptions(
     const TargetOptions &TargetOpts, StringRef ModuleFilename, bool Complain,
     bool AllowCompatibleDifferences) {
@@ -6030,8 +6036,15 @@ bool ASTReader::readASTFileControlBlock(
     Buffer = OwnedBuffer.get();
   }
 
-  // Initialize the stream
-  StringRef Bytes = PCHContainerRdr.ExtractPCH(*Buffer);
+  return readASTFileControlBlock(
+      Filename, PCHContainerRdr.ExtractPCH(*Buffer), FindModuleFileExtensions,
+      Listener, ValidateDiagnosticOptions, ClientLoadCapabilities);
+}
+
+bool ASTReader::readASTFileControlBlock(
+    StringRef Filename, StringRef Bytes, bool FindModuleFileExtensions,
+    ASTReaderListener &Listener, bool ValidateDiagnosticOptions,
+    unsigned ClientLoadCapabilities) {
   BitstreamCursor Stream(Bytes);
 
   // Sniff for the signature.
@@ -6733,6 +6746,13 @@ bool ASTReader::ParseCodeGenOptions(const RecordData &Record,
 #define VALUE_DEBUGOPT(Name, Bits, Default, Compatibility)
 #define ENUM_DEBUGOPT(Name, Type, Bits, Default, Compatibility)
 #include "clang/Basic/CodeGenOptions.def"
+
+  if (Idx < Record.size()) {
+    std::optional<bool> SoftFloat;
+    if (Idx + 1 < Record.size() && Record[Idx + 1] <= 1)
+      SoftFloat = Record[Idx + 1] != 0;
+    Listener.ReadX86RegisterParameterOptions(Record[Idx], SoftFloat);
+  }
 
   return Listener.ReadCodeGenOptions(CGOpts, ModuleFilename, Complain,
                                      AllowCompatibleDifferences);

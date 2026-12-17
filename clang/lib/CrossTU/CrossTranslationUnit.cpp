@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 #include "clang/CrossTU/CrossTranslationUnit.h"
+#include "SourceCTU.h"
 #include "clang/AST/ASTImporter.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/ParentMapContext.h"
@@ -29,6 +30,7 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/ManagedStatic.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/YAMLParser.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
@@ -834,6 +836,8 @@ template <typename T> [[maybe_unused]] static bool hasBodyOrInit(const T *D) {
 
 CrossTranslationUnitContext::CrossTranslationUnitContext(CompilerInstance &CI)
     : Context(CI.getASTContext()), ObjectOnly(CI.getAnalyzerOpts().CodexekCTUObjectOnly), ASTStorage(CI) {
+  if (CI.getAnalyzerOpts().IsNaiveCTUEnabled && CI.getAnalyzerOpts().CodexekCTUSource)
+    Source = std::make_unique<SourceCTU>(CI);
   if (CI.getAnalyzerOpts().ShouldEmitErrorsOnInvalidConfigValue &&
       !CI.getAnalyzerOpts().CTUDir.empty()) {
     auto S = CI.getVirtualFileSystem().status(CI.getAnalyzerOpts().CTUDir);
@@ -849,7 +853,8 @@ CrossTranslationUnitContext::~CrossTranslationUnitContext() {
   // lifecycle. A killed or crashed engine never gets here, so the absence
   // of this marker in a task's stderr means the capture is incomplete and
   // the result must not be finely reused.
-  ASTStorage.emitCaptureEnd();
+  if (!Source)
+    ASTStorage.emitCaptureEnd();
 }
 
 bool CrossTranslationUnitContext::setLinkClosureFile(StringRef File) {
@@ -898,12 +903,92 @@ CrossTranslationUnitContext::findDefInDeclContext(const DeclContext *DC,
 template <typename T>
 llvm::Expected<const T *> CrossTranslationUnitContext::getCrossTUDefinitionImpl(
     const T *D, StringRef CrossTUDir, StringRef IndexName,
-    bool DisplayCTUProgress) {
+    bool DisplayCTUProgress, const Decl *Caller, SourceLocation CallLoc) {
   assert(D && "D is missing, bad call to this function!");
   assert(!hasBodyOrInit(D) &&
          "D has a body or init in current translation unit!");
   ++NumGetCTUCalled;
   const std::optional<std::string> LookupName = getLookupName(D);
+  if (Source) {
+    const auto At = Source->site(Caller, CallLoc);
+    const auto USR = LookupName.value_or("");
+    const auto Miss = [] {
+      return llvm::make_error<IndexError>(index_error_code::missing_definition);
+    };
+    auto Choice = Source->select(*D, USR, At, "query");
+    if (!Choice)
+      return Miss();
+
+    auto UnitOrError = ASTStorage.getASTUnitForFile(Choice->File.Path,
+                                                   DisplayCTUProgress,
+                                                   /*RequireUnit=*/true);
+    ASTUnit *Unit = nullptr;
+    StringRef Verified;
+    if (UnitOrError) {
+      Unit = *UnitOrError;
+      Verified = Source->verifyAST(Unit, Choice->File);
+    } else {
+      llvm::handleAllErrors(UnitOrError.takeError(), [&](const IndexError &E) {
+        Verified = E.getCode() == index_error_code::load_threshold_reached
+                       ? "threshold"
+                       : "load-failed";
+      });
+    }
+    Source->record("ast-load", {{"usr", USR}, {"caller", At.identity()},
+                                {"artifact", Choice->File.identity()},
+                                {"result", Verified}});
+    if (Verified != "ok")
+      return Miss();
+
+    const T *Definition =
+        findDefInDeclContext<T>(Unit->getASTContext().getTranslationUnitDecl(), USR);
+    StringRef Result = "definition-not-in-ast";
+    if (Definition) {
+      Result = "definition-evidence-mismatch";
+      if (Source->verifyDefinition(*Definition, USR, *Choice)) {
+        SourceCTU::Import Import{Choice->File, Definition, {}};
+        llvm::SaveAndRestore Scope(Source->Importing, &Import);
+        // An unimportable donor is a loss of information for this call.
+        // ASTImporter diagnostics must not change the caller's frontend
+        // error state or hide the rest of its analysis.
+        auto &Diags = Context.getDiagnostics();
+        const bool WasSuppressed = Diags.getSuppressAllDiagnostics();
+        Diags.setSuppressAllDiagnostics(true);
+        auto Imported = importDefinition(Definition, Unit);
+        Diags.setSuppressAllDiagnostics(WasSuppressed);
+        Result = Import.Failure;
+        if (Imported) {
+          auto &Importer = getOrCreateASTImporter(Unit);
+          for (const FunctionDecl *FromFD : Import.Bodies)
+            if (const auto *ToFD = dyn_cast_or_null<FunctionDecl>(
+                    Importer.GetAlreadyImportedOrNull(FromFD)))
+              if (!hasError(ToFD))
+                Source->remember(ToFD, Choice->File);
+          if constexpr (std::is_same_v<T, FunctionDecl>) {
+            const auto *Origin = Source->origin(*Imported);
+            if (Origin && *Origin == Choice->File && !hasError(*Imported))
+              Result = "ok";
+            else
+              Result = "body-provenance-unavailable";
+          } else {
+            Result = "ok";
+          }
+          if (Result == "ok") {
+            Source->record("import", {{"usr", USR}, {"caller", At.identity()},
+                                      {"artifact", Choice->File.identity()},
+                                      {"result", Result}});
+            return Imported;
+          }
+        } else {
+          llvm::consumeError(Imported.takeError());
+        }
+      }
+    }
+    Source->record("import", {{"usr", USR}, {"caller", At.identity()},
+                              {"artifact", Choice->File.identity()},
+                              {"result", Result}});
+    return Miss();
+  }
   if (!LookupName)
     return llvm::make_error<IndexError>(
         index_error_code::failed_to_generate_usr);
@@ -984,13 +1069,21 @@ llvm::Expected<const T *> CrossTranslationUnitContext::getCrossTUDefinitionImpl(
 
 llvm::Expected<const FunctionDecl *>
 CrossTranslationUnitContext::getCrossTUDefinition(const FunctionDecl *FD,
-                                                  StringRef CrossTUDir,
-                                                  StringRef IndexName,
-                                                  bool DisplayCTUProgress) {
+                                                   StringRef CrossTUDir,
+                                                   StringRef IndexName,
+                                                   bool DisplayCTUProgress) {
+  return getCrossTUDefinitionForCall(FD, CrossTUDir, IndexName,
+                                    DisplayCTUProgress, nullptr, {});
+}
+
+llvm::Expected<const FunctionDecl *>
+CrossTranslationUnitContext::getCrossTUDefinitionForCall(
+    const FunctionDecl *FD, StringRef CrossTUDir, StringRef IndexName,
+    bool DisplayCTUProgress, const Decl *Caller, SourceLocation CallLoc) {
   if (ObjectOnly)
     return llvm::make_error<IndexError>(index_error_code::failed_import);
   return getCrossTUDefinitionImpl(FD, CrossTUDir, IndexName,
-                                  DisplayCTUProgress);
+                                  DisplayCTUProgress, Caller, CallLoc);
 }
 
 llvm::Expected<const VarDecl *>
@@ -999,7 +1092,7 @@ CrossTranslationUnitContext::getCrossTUDefinition(const VarDecl *VD,
                                                   StringRef IndexName,
                                                   bool DisplayCTUProgress) {
   return getCrossTUDefinitionImpl(VD, CrossTUDir, IndexName,
-                                  DisplayCTUProgress);
+                                  DisplayCTUProgress, nullptr, VD->getLocation());
 }
 
 void CrossTranslationUnitContext::emitCrossTUDiagnostics(const IndexError &IE,
@@ -1115,7 +1208,7 @@ CrossTranslationUnitContext::ASTUnitStorage::ASTUnitStorage(
 
 llvm::Expected<ASTUnit *>
 CrossTranslationUnitContext::ASTUnitStorage::getASTUnitForFile(
-    StringRef FileName, bool DisplayCTUProgress) {
+    StringRef FileName, bool DisplayCTUProgress, bool RequireUnit) {
   // Try the cache first.
   auto ASTCacheEntry = FileASTUnitMap.find(FileName);
   if (ASTCacheEntry == FileASTUnitMap.end()) {
@@ -1152,6 +1245,9 @@ CrossTranslationUnitContext::ASTUnitStorage::getASTUnitForFile(
     }
 
     std::unique_ptr<ASTUnit> LoadedUnit = std::move(LoadAttempt.get());
+    if (RequireUnit && !LoadedUnit)
+      return llvm::make_error<IndexError>(
+          index_error_code::failed_to_get_external_ast);
 
     // Need the raw pointer and the unique_ptr as well.
     ASTUnit *Unit = LoadedUnit.get();
@@ -1379,6 +1475,16 @@ void CrossTranslationUnitContext::ASTUnitStorage::noteImportFailure(
 llvm::Expected<ASTUnit *> CrossTranslationUnitContext::loadExternalAST(
     StringRef LookupName, StringRef CrossTUDir, StringRef IndexName,
     bool DisplayCTUProgress, StringRef CallerSource) {
+  if (Source) {
+    // Raw USR queries (e.g. from model summaries) carry no declaration proof.
+    // They may not open a replay index or bypass the source candidate gates.
+    Source->record("query", {{"usr", LookupName},
+                            {"caller", Source->site(nullptr, {}).identity()},
+                            {"result", "caller-evidence-unavailable"},
+                            {"coverage_complete", false},
+                            {"candidates", llvm::json::Array()}});
+    return llvm::make_error<IndexError>(index_error_code::missing_definition);
+  }
   // FIXME: The current implementation only supports loading decls with
   //        a lookup name from a single translation unit. If multiple
   //        translation units contains decls with the same lookup name an
@@ -1431,8 +1537,10 @@ CrossTranslationUnitContext::ASTLoader::load(StringRef Identifier) {
 CrossTranslationUnitContext::LoadResultTy
 CrossTranslationUnitContext::ASTLoader::loadFromDump(StringRef ASTDumpPath) {
   auto DiagOpts = std::make_shared<DiagnosticOptions>();
-  TextDiagnosticPrinter *DiagClient =
-      new TextDiagnosticPrinter(llvm::errs(), *DiagOpts);
+  DiagnosticConsumer *DiagClient = CI.getAnalyzerOpts().CodexekCTUSource
+      ? static_cast<DiagnosticConsumer *>(new IgnoringDiagConsumer())
+      : static_cast<DiagnosticConsumer *>(
+            new TextDiagnosticPrinter(llvm::errs(), *DiagOpts));
   auto Diags = llvm::makeIntrusiveRefCnt<DiagnosticsEngine>(
       DiagnosticIDs::create(), *DiagOpts, DiagClient);
   return ASTUnit::LoadFromASTFile(
@@ -1627,14 +1735,21 @@ CrossTranslationUnitContext::importDefinitionImpl(const T *D, ASTUnit *Unit) {
         Reason = "unsupported-construct";
         break;
       case ASTImportError::Unknown:
+        if (Source)
+          break;
         llvm_unreachable("Unknown import error happened.");
         break;
       }
     });
-    ASTStorage.noteImportFailure(Reason);
+    if (Source && Source->Importing)
+      Source->Importing->Failure = Reason;
+    else
+      ASTStorage.noteImportFailure(Reason);
     return llvm::make_error<IndexError>(index_error_code::failed_import);
   }
   auto *ToDecl = cast<T>(*ToDeclOrError);
+  if (Source && !hasBodyOrInit(ToDecl))
+    return llvm::make_error<IndexError>(index_error_code::failed_import);
   assert(hasBodyOrInit(ToDecl) && "Imported Decl should have body or init.");
   ++NumGetCTUSuccess;
 
@@ -1736,6 +1851,9 @@ CrossTranslationUnitContext::getOrCreateASTImporter(ASTUnit *Unit) {
   // this foreign unit — explicit queries and incidental passengers alike.
   NewImporter->setShouldImportFunctionBody(
       [this](const FunctionDecl *FD) { return shouldImportForeignBody(FD); });
+  if (Source)
+    NewImporter->setShouldImportVariableInitializer(
+        [this](const VarDecl *VD) { return shouldImportForeignInitializer(VD); });
   ASTUnitImporterMap[From.getTranslationUnitDecl()].reset(NewImporter);
   return *NewImporter;
 }
@@ -1752,6 +1870,34 @@ CrossTranslationUnitContext::getMacroExpansionContextForSourceLocation(
 // winner for THIS caller TU. Bodies of other candidates must not inline —
 // their use would make diagnostics depend on import order.
 bool CrossTranslationUnitContext::isChosenCandidate(const Decl *D) const {
+  return isChosenCandidateForCall(D, nullptr, {});
+}
+
+bool CrossTranslationUnitContext::isChosenCandidateForCall(
+    const Decl *D, const Decl *Caller, SourceLocation CallLoc) const {
+  if (Source) {
+    const auto *FD = dyn_cast<FunctionDecl>(D);
+    const auto *File = FD ? Source->origin(FD) : nullptr;
+    const auto At = Source->site(Caller, CallLoc);
+    const auto USR = getLookupName(D).value_or("");
+    if (hasError(D)) {
+      Source->record("body-check", {{"usr", USR}, {"caller", At.identity()},
+                                    {"result", "body-import-error"}});
+      return false;
+    }
+    if (!File || !FD->isExternallyVisible()) {
+      const auto *CallerFD = dyn_cast_or_null<FunctionDecl>(Caller);
+      const auto *CallerFile = CallerFD ? Source->origin(CallerFD) : nullptr;
+      const bool Allowed = File && CallerFile && *File == *CallerFile;
+      Source->record("body-check", {{"usr", USR}, {"caller", At.identity()},
+                                     {"result", Allowed ? "local-to-donor"
+                                                        : "body-provenance-unavailable"}});
+      return Allowed;
+    }
+    return Source->select(*FD, USR, At, "body-check", File).has_value();
+  }
+  if (hasError(D))
+    return false;
   const SourceManager &SM = Context.getSourceManager();
   const std::optional<std::string> LookupName = getLookupName(D);
   if (!LookupName)
@@ -1783,6 +1929,38 @@ bool CrossTranslationUnitContext::isChosenCandidate(const Decl *D) const {
 bool CrossTranslationUnitContext::shouldImportForeignBody(
     const FunctionDecl *FromFD) {
   if (ObjectOnly) return false;
+  if (Source) {
+    auto *Import = Source->Importing;
+    if (!Import || FromFD->isInvalidDecl())
+      return false;
+    auto Importer = ASTUnitImporterMap.find(FromFD->getTranslationUnitDecl());
+    if (Importer == ASTUnitImporterMap.end())
+      return false;
+    const auto *To = dyn_cast_or_null<FunctionDecl>(
+        Importer->second->GetAlreadyImportedOrNull(FromFD));
+    if (To && To->hasBody())
+      return false;
+    if (FromFD != Import->Requested) {
+      const auto At = Source->importSite(Import->File, Import->Requested);
+      const auto USR = getLookupName(FromFD).value_or("");
+      if (FromFD->isExternallyVisible()) {
+        auto Choice = Source->select(*FromFD, USR, At, "body-gate", &Import->File);
+        if (!Choice)
+          return false;
+        if (!Source->verifyDefinition(*FromFD, USR, *Choice)) {
+          Source->record("body-rejected", {{"usr", USR}, {"caller", At.identity()},
+                                          {"result", "definition-evidence-mismatch"}});
+          return false;
+        }
+      } else {
+        Source->record("body-gate", {{"usr", USR}, {"caller", At.identity()},
+                                     {"required", Import->File.identity()},
+                                     {"result", "local-to-donor"}});
+      }
+    }
+    Import->Bodies.push_back(FromFD);
+    return true;
+  }
   const std::optional<std::string> LookupName = getLookupName(FromFD);
   if (!LookupName)
     return true;
@@ -1802,9 +1980,52 @@ bool CrossTranslationUnitContext::shouldImportForeignBody(
 }
 
 bool CrossTranslationUnitContext::isImportedAsNew(const Decl *ToDecl) const {
+  if (Source)
+    if (const auto *FD = dyn_cast<FunctionDecl>(ToDecl))
+      if (Source->origin(FD))
+        return true;
   if (!ImporterSharedSt)
     return false;
   return ImporterSharedSt->isNewDecl(const_cast<Decl *>(ToDecl));
+}
+
+bool CrossTranslationUnitContext::shouldImportForeignInitializer(
+    const VarDecl *FromVD) {
+  if (FromVD->isInvalidDecl())
+    return false;
+  if (!FromVD->isExternallyVisible())
+    return true;
+  const auto *Import = Source->Importing;
+  if (!Import)
+    return false;
+  if (FromVD == Import->Requested)
+    return true;
+
+  // The entry's AST holds a single global storage binding. Use the same
+  // entry-based selection as an explicit external variable query, including
+  // when a function nested in a donor refers to the variable.
+  const auto At = Source->site(nullptr, {});
+  const auto USR = getLookupName(FromVD).value_or("");
+  auto Choice = Source->select(*FromVD, USR, At, "initializer-gate", &Import->File);
+  if (!Choice)
+    return false;
+  if (Source->verifyDefinition(*FromVD, USR, *Choice))
+    return true;
+  Source->record("initializer-rejected", {{"usr", USR}, {"caller", At.identity()},
+                                           {"artifact", Import->File.identity()},
+                                           {"result", "definition-evidence-mismatch"}});
+  return false;
+}
+
+void CrossTranslationUnitContext::noteSourceCTUBodyEntry(
+    const Decl *D, const Decl *Caller, SourceLocation CallLoc) {
+  if (!Source)
+    return;
+  const auto *FD = dyn_cast<FunctionDecl>(D);
+  if (const auto *File = FD ? Source->origin(FD) : nullptr)
+    Source->record("body-entered", {{"usr", getLookupName(D).value_or("")},
+                                    {"caller", Source->site(Caller, CallLoc).identity()},
+                                    {"artifact", File->identity()}});
 }
 
 bool CrossTranslationUnitContext::hasError(const Decl *ToDecl) const {

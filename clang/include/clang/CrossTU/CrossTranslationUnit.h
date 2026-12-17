@@ -39,6 +39,7 @@ class TranslationUnitDecl;
 namespace cross_tu {
 
 struct SQLiteCTUIndex;
+class SourceCTU;
 
 enum class index_error_code {
   success = 0,
@@ -152,6 +153,10 @@ public:
   llvm::Expected<const FunctionDecl *>
   getCrossTUDefinition(const FunctionDecl *FD, StringRef CrossTUDir,
                        StringRef IndexName, bool DisplayCTUProgress = false);
+  llvm::Expected<const FunctionDecl *>
+  getCrossTUDefinitionForCall(const FunctionDecl *FD, StringRef CrossTUDir,
+                             StringRef IndexName, bool DisplayCTUProgress,
+                             const Decl *Caller, SourceLocation CallLoc);
   llvm::Expected<const VarDecl *>
   getCrossTUDefinition(const VarDecl *VD, StringRef CrossTUDir,
                        StringRef IndexName, bool DisplayCTUProgress = false);
@@ -219,6 +224,12 @@ public:
   /// caller TU (transitively imported passengers of a losing candidate are
   /// refused so diagnostics never depend on import order).
   bool isChosenCandidate(const Decl *D) const;
+  bool isChosenCandidateForCall(const Decl *D, const Decl *Caller,
+                                SourceLocation CallLoc) const;
+
+  /// Counts an imported function only when the analyzer enters its CFG.
+  void noteSourceCTUBodyEntry(const Decl *D, const Decl *Caller,
+                             SourceLocation CallLoc);
 
   /// codeXek RF01-R: import-time gate consulted for every foreign function
   /// body before it enters this TU's AST (explicitly queried or pulled in
@@ -233,13 +244,16 @@ public:
   bool hasError(const Decl *ToDecl) const;
 
 private:
+  bool shouldImportForeignInitializer(const VarDecl *FromVD);
   void lazyInitImporterSharedSt(TranslationUnitDecl *ToTU);
   ASTImporter &getOrCreateASTImporter(ASTUnit *Unit);
   template <typename T>
   llvm::Expected<const T *> getCrossTUDefinitionImpl(const T *D,
                                                      StringRef CrossTUDir,
                                                      StringRef IndexName,
-                                                     bool DisplayCTUProgress);
+                                                     bool DisplayCTUProgress,
+                                                     const Decl *Caller,
+                                                     SourceLocation CallLoc);
   template <typename T>
   const T *findDefInDeclContext(const DeclContext *DC,
                                 StringRef LookupName);
@@ -252,6 +266,7 @@ private:
   ImporterMapTy ASTUnitImporterMap;
 
   ASTContext &Context;
+  std::unique_ptr<SourceCTU> Source;
   bool ObjectOnly = false;
   std::shared_ptr<ASTImporterSharedState> ImporterSharedSt;
 
@@ -377,7 +392,8 @@ private:
   private:
     llvm::Error ensureCTUIndexLoaded(StringRef CrossTUDir, StringRef IndexName);
     llvm::Expected<ASTUnit *> getASTUnitForFile(StringRef FileName,
-                                                bool DisplayCTUProgress);
+                                                bool DisplayCTUProgress,
+                                                bool RequireUnit = false);
 
     template <typename... T> using BaseMapTy = llvm::StringMap<T...>;
     using OwningMapTy = BaseMapTy<std::unique_ptr<clang::ASTUnit>>;

@@ -17,6 +17,7 @@
 #include "clang/Analysis/ConstructionContext.h"
 #include "clang/Analysis/CodexekKBInline.h"
 #include "clang/Basic/FileManager.h"
+#include "clang/CrossTU/CrossTranslationUnit.h"
 #include "clang/StaticAnalyzer/Core/CheckerManager.h"
 #include "clang/StaticAnalyzer/Core/PathSensitive/CallEvent.h"
 #include "clang/StaticAnalyzer/Core/PathSensitive/DynamicExtent.h"
@@ -63,6 +64,12 @@ void ExprEngine::processCallEnter(CallEnter CE, ExplodedNode *Pred) {
   // begun, and add the resultant nodes to the worklist.
   ExplodedNode *Node = Engine.makeNode(Loc, Pred->getState(), Pred);
   if (Node) {
+    const auto *Callee = CE.getCalleeStackFrame();
+    const auto *Caller = Callee->getParent();
+    const auto *Call = Callee->getCallSite();
+    getCrossTranslationUnitContext()->noteSourceCTUBodyEntry(
+        Callee->getDecl(), Caller ? Caller->getDecl() : nullptr,
+        Call ? Call->getExprLoc() : SourceLocation());
     // FIXME: In the `processBeginOfFunction` callback
     // `ExprEngine::getCurrStackFrame()` can be different from the
     // `StackFrame` queried from e.g. the `ExplodedNode`s. I'm not

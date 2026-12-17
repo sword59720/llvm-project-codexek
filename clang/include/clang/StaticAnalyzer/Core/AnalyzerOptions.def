@@ -89,6 +89,15 @@ ANALYZER_OPTION(bool, CodexekCTUObjectOnly, "codexek-ctu-object-only",
                 "Resolve cross-TU objects for summaries without importing "
                 "foreign function bodies (explicit summary-only analysis).", false)
 
+ANALYZER_OPTION(bool, CodexekCTUSource, "codexek-ctu-source",
+                "Use the codeXek source CTU index and version 2 observations.",
+                false)
+
+ANALYZER_OPTION(bool, CodexekCTUSourceCoverageComplete,
+                "codexek-ctu-source-coverage-complete",
+                "The supplied source snapshot has an enumerated project scope.",
+                false)
+
 ANALYZER_OPTION(bool, ShouldIncludeImplicitDtorsInCFG, "cfg-implicit-dtors",
                 "Whether or not implicit destructors for C++ objects "
                 "should be included in the CFG.",
@@ -544,6 +553,16 @@ ANALYZER_OPTION(
 
 ANALYZER_OPTION(StringRef, CTUDir, "ctu-dir",
                 "The directory containing the CTU related files.", "")
+
+ANALYZER_OPTION(StringRef, CodexekCTUEntry, "codexek-ctu-source-entry",
+                "Absolute logical input source for the source CTU task.", "")
+
+ANALYZER_OPTION(StringRef, CodexekCTUEntryVariant,
+                "codexek-ctu-source-entry-variant",
+                "Stable variant identity of the source CTU task.", "")
+
+ANALYZER_OPTION(StringRef, CodexekCTUSnapshot, "codexek-ctu-source-snapshot",
+                "Frozen snapshot identity supplied by the source CTU task.", "")
 
 ANALYZER_OPTION(StringRef, CTULinkClosure, "ctu-link-closure",
                 "codeXek S-L2 (design §438): path to a per-caller link-group "

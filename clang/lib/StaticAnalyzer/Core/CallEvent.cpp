@@ -594,18 +594,18 @@ RuntimeDefinition AnyFunctionCall::getRuntimeDefinition() const {
       *Engine.getCrossTranslationUnitContext();
 
   AnalyzerOptions &Opts = Engine.getAnalysisManager().options;
+  const Decl *Caller = getStackFrame()->getDecl();
+  const auto CallLoc = getOriginExpr() ? getOriginExpr()->getExprLoc()
+                                       : SourceLocation();
 
   if (Body) {
     const Decl* Decl = AD->getDecl();
     if (Opts.IsNaiveCTUEnabled && CTUCtx.isImportedAsNew(Decl)) {
-      // A newly created definition, but we had error(s) during the import.
-      if (CTUCtx.hasError(Decl))
-        return {};
       // codeXek DU01: definitions pulled in as passengers of another import
       // bypassed per-caller duplicate resolution. Only the candidate that
       // resolution would choose for this caller may inline; anything else
       // degrades conservatively so diagnostics never depend on import order.
-      if (!CTUCtx.isChosenCandidate(Decl))
+      if (!CTUCtx.isChosenCandidateForCall(Decl, Caller, CallLoc))
         return {};
       return RuntimeDefinition(Decl, /*Foreign=*/true);
     }
@@ -618,8 +618,8 @@ RuntimeDefinition AnyFunctionCall::getRuntimeDefinition() const {
 
   CTUCtx.setLinkClosureFile(Opts.CTULinkClosure);
   llvm::Expected<const FunctionDecl *> CTUDeclOrError =
-      CTUCtx.getCrossTUDefinition(FD, Opts.CTUDir, Opts.CTUIndexName,
-                                  Opts.DisplayCTUProgress);
+      CTUCtx.getCrossTUDefinitionForCall(FD, Opts.CTUDir, Opts.CTUIndexName,
+                                        Opts.DisplayCTUProgress, Caller, CallLoc);
 
   if (!CTUDeclOrError) {
     handleAllErrors(CTUDeclOrError.takeError(),
