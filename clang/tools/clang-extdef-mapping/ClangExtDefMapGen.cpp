@@ -56,7 +56,7 @@ static cl::opt<bool> EmitMetadata(
 
 class MapExtDefNamesConsumer : public ASTConsumer {
 public:
-  MapExtDefNamesConsumer(ASTContext &Context, X86RegisterParameters RegParm,
+  MapExtDefNamesConsumer(ASTContext &Context, SourceCTUABIOptions RegParm,
                          StringRef AstFilePath = {}, StringRef AstDigest = {})
       : Ctx(Context), SM(Context.getSourceManager()),
         CurrentFileName(AstFilePath.str()), AstHash(AstDigest.str()),
@@ -87,7 +87,7 @@ private:
   llvm::StringMap<std::string> Index;
   std::string CurrentFileName;
   std::string AstHash;
-  X86RegisterParameters RegParm;
+  SourceCTUABIOptions RegParm;
   std::optional<ASTNameGenerator> Names;
   std::map<std::string, llvm::json::Object> Metadata;
 };
@@ -120,8 +120,9 @@ void MapExtDefNamesConsumer::addIfInMain(const DeclaratorDecl *DD,
   assert(!LookupName->empty() && "Lookup name should be non-empty.");
 
   if (EmitMetadata) {
-    if (SM.isWrittenInMainFile(SM.getExpansionLoc(defStart)))
-      addMetadata(*DD, *LookupName);
+    // The serialized TU can provide external definitions from an included
+    // file. Keep the actual definition location in the structured entry.
+    addMetadata(*DD, *LookupName);
     return;
   }
 
@@ -176,7 +177,7 @@ protected:
                                                  llvm::StringRef) override {
     return std::make_unique<MapExtDefNamesConsumer>(
         CI.getASTContext(),
-        getSourceCTURegisters(CI.getCodeGenOpts()));
+        getSourceCTUABIOptions(CI.getCodeGenOpts()));
   }
 };
 
@@ -215,11 +216,9 @@ static bool HandleAST(StringRef AstPath) {
   IntrusiveRefCntPtr<DiagnosticsEngine> DiagEngine =
       GetDiagnosticsEngine(*DiagOpts);
 
-  auto VFS = EmitMetadata ? llvm::vfs::getRealFileSystem()
-                          : CI->getVirtualFileSystemPtr();
   std::unique_ptr<ASTUnit> Unit = ASTUnit::LoadFromASTFile(
       AstPath, CI->getPCHContainerOperations()->getRawReader(),
-      ASTUnit::LoadASTOnly, std::move(VFS), DiagOpts, DiagEngine,
+      ASTUnit::LoadASTOnly, llvm::vfs::getRealFileSystem(), DiagOpts, DiagEngine,
       CI->getFileSystemOpts(), CI->getHeaderSearchOpts());
 
   if (!Unit)
@@ -241,7 +240,7 @@ static bool HandleAST(StringRef AstPath) {
   FM.makeAbsolutePath(AbsPath);
 
   MapExtDefNamesConsumer Consumer =
-      MapExtDefNamesConsumer(Unit->getASTContext(), Evidence.Registers, AbsPath,
+      MapExtDefNamesConsumer(Unit->getASTContext(), Evidence.Options, AbsPath,
                              Evidence.Digest);
   Consumer.HandleTranslationUnit(Unit->getASTContext());
 

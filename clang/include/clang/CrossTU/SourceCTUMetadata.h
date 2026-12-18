@@ -21,23 +21,24 @@ class DeclaratorDecl;
 
 namespace cross_tu {
 
-struct X86RegisterParameters {
+struct SourceCTUABIOptions {
   std::optional<unsigned> Default;
   std::optional<bool> SoftFloat;
+  std::optional<unsigned> ARMFloatMode;
 };
 
 struct SerializedSourceCTUEvidence {
   std::string Digest;
-  X86RegisterParameters Registers;
+  SourceCTUABIOptions Options;
 };
 
-X86RegisterParameters getSourceCTURegisters(const CodeGenOptions &Opts);
+SourceCTUABIOptions getSourceCTUABIOptions(const CodeGenOptions &Opts);
 std::optional<SerializedSourceCTUEvidence>
 getSerializedSourceCTUEvidence(const ASTUnit &Unit, llvm::StringRef Path);
 
 llvm::StringRef getSourceCTULanguage(const ASTContext &Ctx);
 llvm::json::Object getSourceCTUABI(const ASTContext &Ctx,
-                                 X86RegisterParameters RegParm);
+                                 SourceCTUABIOptions RegParm);
 std::optional<llvm::json::Object>
 getSourceCTUDeclaration(const DeclaratorDecl &DD, llvm::StringRef USR,
                         ASTNameGenerator &Names, bool IsDefinition);

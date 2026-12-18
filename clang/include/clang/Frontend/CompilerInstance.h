@@ -87,6 +87,8 @@ class CompilerInstance : public ModuleLoader {
 
   /// The virtual file system instance.
   IntrusiveRefCntPtr<llvm::vfs::FileSystem> VFS;
+  /// The client's filesystem before invocation overlays are applied.
+  IntrusiveRefCntPtr<llvm::vfs::FileSystem> BaseVFS;
 
   /// The diagnostics engine instance.
   IntrusiveRefCntPtr<DiagnosticsEngine> Diagnostics;
@@ -451,6 +453,7 @@ public:
 
   /// Use the given file system.
   void setVirtualFileSystem(IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS) {
+    BaseVFS = FS;
     VFS = std::move(FS);
   }
 
@@ -458,6 +461,10 @@ public:
 
   IntrusiveRefCntPtr<llvm::vfs::FileSystem> getVirtualFileSystemPtr() const {
     return VFS;
+  }
+
+  IntrusiveRefCntPtr<llvm::vfs::FileSystem> getBaseVirtualFileSystemPtr() const {
+    return BaseVFS;
   }
 
   /// @}

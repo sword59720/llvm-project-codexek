@@ -151,6 +151,9 @@ public:
   virtual void ReadX86RegisterParameterOptions(
       uint64_t Default, std::optional<bool> SoftFloat) {}
 
+  /// Receives the ARM32 float ABI override recorded by the writer.
+  virtual void ReadARMFloatABI(uint64_t Mode) {}
+
   /// Receives the target options.
   ///
   /// \returns true to indicate the target options are invalid, or false
@@ -301,6 +304,7 @@ public:
                           bool AllowCompatibleDifferences) override;
   void ReadX86RegisterParameterOptions(
       uint64_t Default, std::optional<bool> SoftFloat) override;
+  void ReadARMFloatABI(uint64_t Mode) override;
   bool ReadTargetOptions(const TargetOptions &TargetOpts,
                          StringRef ModuleFilename, bool Complain,
                          bool AllowCompatibleDifferences) override;

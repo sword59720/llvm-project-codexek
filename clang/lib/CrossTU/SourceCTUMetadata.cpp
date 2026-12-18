@@ -70,7 +70,7 @@ static StringRef tlsName(const VarDecl *VD) {
   llvm_unreachable("unknown TLS kind");
 }
 
-class RegisterParameterListener : public ASTReaderListener {
+class SourceABIListener : public ASTReaderListener {
 public:
   void ReadX86RegisterParameterOptions(
       uint64_t Default, std::optional<bool> SoftFloat) override {
@@ -79,14 +79,22 @@ public:
     Options.SoftFloat = SoftFloat;
   }
 
-  X86RegisterParameters Options;
+  void ReadARMFloatABI(uint64_t Mode) override {
+    if (Mode <= 2)
+      Options.ARMFloatMode = static_cast<unsigned>(Mode);
+  }
+
+  SourceCTUABIOptions Options;
 };
 
 } // namespace
 
-X86RegisterParameters
-clang::cross_tu::getSourceCTURegisters(const CodeGenOptions &Opts) {
-  return {unsigned(Opts.NumRegisterParameters), Opts.FloatABI == "soft"};
+SourceCTUABIOptions
+clang::cross_tu::getSourceCTUABIOptions(const CodeGenOptions &Opts) {
+  const unsigned ARMFloatMode = Opts.FloatABI == "soft" ? 1 :
+                                Opts.FloatABI == "hard" ? 2 : 0;
+  return {unsigned(Opts.NumRegisterParameters), Opts.FloatABI == "soft",
+          ARMFloatMode};
 }
 
 std::optional<SerializedSourceCTUEvidence>
@@ -100,18 +108,19 @@ clang::cross_tu::getSerializedSourceCTUEvidence(const ASTUnit &Unit,
 
   // The primary buffer is the artifact actually loaded after any VFS
   // redirections. Read both the ABI settings and digest from those bytes.
-  RegisterParameterListener RegParm;
-  if (Unit.getASTContext().getTargetInfo().getTriple().getArch() ==
-      llvm::Triple::x86) {
+  SourceABIListener Listener;
+  const auto &Triple = Unit.getASTContext().getTargetInfo().getTriple();
+  if (Triple.getArch() == llvm::Triple::x86 || Triple.isARM() ||
+      Triple.isThumb()) {
     if (ASTReader::readASTFileControlBlock(
             Path, Buffer->getBuffer(), /*FindModuleFileExtensions=*/false,
-            RegParm, /*ValidateDiagnosticOptions=*/false))
-      RegParm.Options = {};
+            Listener, /*ValidateDiagnosticOptions=*/false))
+      Listener.Options = {};
   }
   return SerializedSourceCTUEvidence{
       toHex(SHA256::hash(arrayRefFromStringRef(Buffer->getBuffer())),
             /*LowerCase=*/true),
-      RegParm.Options};
+      Listener.Options};
 }
 
 StringRef clang::cross_tu::getSourceCTULanguage(const ASTContext &Ctx) {
@@ -122,7 +131,7 @@ StringRef clang::cross_tu::getSourceCTULanguage(const ASTContext &Ctx) {
 }
 
 llvm::json::Object clang::cross_tu::getSourceCTUABI(
-    const ASTContext &Ctx, X86RegisterParameters RegParm) {
+    const ASTContext &Ctx, SourceCTUABIOptions Options) {
   const auto &Target = Ctx.getTargetInfo();
   const auto &Lang = Ctx.getLangOpts();
   llvm::json::Object ABI{
@@ -144,11 +153,23 @@ llvm::json::Object clang::cross_tu::getSourceCTUABI(
   if (Target.getTriple().getArch() != llvm::Triple::x86) {
     ABI["regparm_default"] = -1;
   } else {
-    ABI["regparm_default"] = RegParm.Default ? llvm::json::Value(*RegParm.Default)
+    ABI["regparm_default"] = Options.Default ? llvm::json::Value(*Options.Default)
                                               : llvm::json::Value(nullptr);
     ABI["regparm_soft_float"] =
-        RegParm.SoftFloat ? llvm::json::Value(*RegParm.SoftFloat)
+        Options.SoftFloat ? llvm::json::Value(*Options.SoftFloat)
                           : llvm::json::Value(nullptr);
+  }
+  const auto &Triple = Target.getTriple();
+  if (Triple.isARM() || Triple.isThumb()) {
+    // Match the default PCS selected in CodeGenModule for ARM targets.
+    ABI["arm_float_pcs"] = nullptr;
+    if (Triple.isOSWindows() || Target.getABI() == "aapcs16")
+      ABI["arm_float_pcs"] = "vfp";
+    else if (Target.getABI() == "apcs-gnu")
+      ABI["arm_float_pcs"] = "base";
+    else if (const auto Mode = Options.ARMFloatMode)
+      ABI["arm_float_pcs"] =
+          *Mode == 2 || (*Mode != 1 && Triple.isHardFloatABI()) ? "vfp" : "base";
   }
   if (Lang.CPlusPlus)
     ABI["cxx_abi"] = int(Target.getCXXABI().getKind());

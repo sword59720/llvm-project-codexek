@@ -48,10 +48,10 @@ def write(rel, body):
     return path
 
 
-def artifact(source, name, *flags):
+def artifact(source, name, *flags, target=TARGET):
     ast = ROOT / (name + ".ast")
     std = "-std=c++17" if source.suffix == ".cpp" else "-std=c11"
-    run(*TARGET, std, *flags, "-emit-ast", source, "-o", ast)
+    run(*target, std, *flags, "-emit-ast", source, "-o", ast)
     mapped, _ = run("--codexek-metadata", ast, "--", cl=MAPPER)
     metadata = json.loads(mapped)
     sha = hashlib.sha256(ast.read_bytes()).hexdigest()
@@ -85,7 +85,7 @@ def make_index(path, items, *, unavailable=None, corrupt=None):
                 db.execute(f"INSERT INTO {table} VALUES(" + ",".join("?" for _ in values) + ")", values)
 
 
-def analyze(source, index, *, mode="all", extra=()):
+def analyze(source, index, *, mode="all", extra=(), target=TARGET):
     flags = {
         "experimental-enable-naive-ctu-analysis": "true",
         "codexek-ctu-source": "true",
@@ -99,7 +99,7 @@ def analyze(source, index, *, mode="all", extra=()):
     }
     config = [part for k, v in flags.items() for part in ("-analyzer-config", f"{k}={v}")]
     std = "-std=c++17" if source.suffix == ".cpp" else "-std=c11"
-    _, stderr = run("--analyze", *TARGET, std, "-Xclang", "-analyzer-checker=core,debug.ExprInspection",
+    _, stderr = run("--analyze", *target, std, "-Xclang", "-analyzer-checker=core,debug.ExprInspection",
                     *[arg for part in config for arg in ("-Xclang", part)],
                     *extra, "-o", ROOT / "results.plist", source)
     events = [json.loads(line[len("codexek-ctu-source: "):]) for line in stderr.splitlines()
@@ -337,6 +337,86 @@ int use(void){clang_analyzer_eval(outer()==7); return 0;}
     assert only(events, "body-entered", "outer")
 
 
+def arm_float_abi():
+    target = ("-target", "armv7-none-linux-gnueabi")
+    flags = ("-Xclang", "-mfloat-abi", "-Xclang")
+    main = write("arm/app/main.c", "float foreign(float); float use(float x){return foreign(x);}")
+    soft = artifact(write("arm/app/near.c", "float foreign(float x){return x+1;}"),
+                    "arm-soft", *flags, "soft", target=target)
+    hard = artifact(write("arm/lib/far.c", "float foreign(float x){return x+2;}"),
+                    "arm-hard", *flags, "hard", target=target)
+    for opt, item in (("soft", soft), ("hard", hard)):
+        ir, _ = run(*target, *flags, opt, "-S", "-emit-llvm", item[0], "-o", "-")
+        assert ("arm_aapcs_vfpcc float @foreign" in ir) == (opt == "hard")
+    index = ROOT / "arm.db"
+    make_index(index, [soft, hard])
+    _, events = analyze(main, index, target=target, extra=(*flags, "hard"))
+    query = only(events, "query", "foreign")[0]
+    assert query["chosen"]["variant"] == "arm-hard", query
+    assert any(c["variant"] == "arm-soft" and c["reason"] == "abi-mismatch"
+               for c in query["candidates"]), query
+    assert only(events, "body-entered", "foreign")[0]["artifact"]["variant"] == "arm-hard"
+
+    with sqlite3.connect(index) as db:
+        incomplete = dict(soft[-1]["abi"])
+        del incomplete["arm_float_pcs"]
+        db.execute("UPDATE definitions SET abi=? WHERE variant='arm-soft'",
+                   (json.dumps(incomplete),))
+    _, events = analyze(main, index, target=target, extra=(*flags, "hard"))
+    query = only(events, "query", "foreign")[0]
+    assert not query["coverage_complete"] and query["chosen"]["variant"] == "arm-hard", query
+    assert any(c["reason"] == "abi-evidence-unavailable" for c in query["candidates"]), query
+
+    with sqlite3.connect(index) as db:
+        db.execute("UPDATE definitions SET abi=? WHERE variant='arm-soft'",
+                   (json.dumps(hard[-1]["abi"]),))
+    _, events = analyze(main, index, target=target, extra=(*flags, "hard"))
+    assert only(events, "ast-load", "foreign")[0]["result"] == "ast-abi-mismatch"
+    assert not only(events, "body-entered", "foreign")
+
+
+def contained_definition():
+    write("header/lib/values.h", "#define VALUE 17\n")
+    header = write("header/lib/implementation.h", "int contained(int x){return x+VALUE;}\n")
+    donor = artifact(write("header/lib/unit.c", '#include "values.h"\n#include "implementation.h"\n'),
+                     "header-donor")
+    row = next(d for d in donor[-1]["definitions"] if d["name"] == "contained")
+    assert row["def_loc"]["file"] == str(header)
+    main = write("header/app/main.c", """
+void clang_analyzer_eval(int);
+int contained(int);
+void use(void){clang_analyzer_eval(contained(2)==19);}
+""")
+    index = ROOT / "header.db"
+    make_index(index, [donor])
+    stderr, events = analyze(main, index)
+    assert "warning: TRUE" in stderr and only(events, "body-entered", "contained")
+
+
+def caller_overlay():
+    original = write("overlays/lib/shared.h", "#define VALUE 17\n")
+    alternate = write("overlays/app/shared.h", "#define VALUE 90000\n")
+    donor = artifact(write("overlays/lib/unit.c",
+                           '#include "shared.h"\nint provider(void){return VALUE;}\n'), "vfs-donor")
+    main = write("overlays/app/main.c", """
+void clang_analyzer_eval(int);
+int provider(void);
+void use(void){clang_analyzer_eval(provider()==17);}
+""")
+    index = ROOT / "overlays.db"
+    make_index(index, [donor])
+    overlay = write("overlays/caller.json", json.dumps({
+        "version": 0, "roots": [{"type": "file", "name": original.as_posix(),
+                                  "external-contents": alternate.as_posix()}]}))
+    for flags in ((), ("-ivfsoverlay", overlay)):
+        stderr, events = analyze(main, index, extra=flags)
+        assert "warning: TRUE" in stderr, stderr
+        assert only(events, "body-entered", "provider"), events
+
+
 c_cases()
 initializer_cases()
 cpp_cases()
+arm_float_abi()
+contained_definition()
+caller_overlay()

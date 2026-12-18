@@ -1537,16 +1537,31 @@ CrossTranslationUnitContext::ASTLoader::load(StringRef Identifier) {
 CrossTranslationUnitContext::LoadResultTy
 CrossTranslationUnitContext::ASTLoader::loadFromDump(StringRef ASTDumpPath) {
   auto DiagOpts = std::make_shared<DiagnosticOptions>();
-  DiagnosticConsumer *DiagClient = CI.getAnalyzerOpts().CodexekCTUSource
+  const bool SourceMode = CI.getAnalyzerOpts().CodexekCTUSource;
+  DiagnosticConsumer *DiagClient = SourceMode
       ? static_cast<DiagnosticConsumer *>(new IgnoringDiagConsumer())
       : static_cast<DiagnosticConsumer *>(
             new TextDiagnosticPrinter(llvm::errs(), *DiagOpts));
   auto Diags = llvm::makeIntrusiveRefCnt<DiagnosticsEngine>(
       DiagnosticIDs::create(), *DiagOpts, DiagClient);
+  // Source ASTs carry their own recovery overlays. Keep the client's base
+  // filesystem (including any restrictions) but exclude the entry TU's
+  // invocation overlays from the donor view.
+  auto VFS = SourceMode ? CI.getBaseVirtualFileSystemPtr()
+                        : CI.getVirtualFileSystemPtr();
+  if (!VFS)
+    return llvm::make_error<IndexError>(index_error_code::failed_to_get_external_ast);
+  auto HSOpts = CI.getHeaderSearchOpts();
+  if (SourceMode) {
+    // A prebuilt-module mapping is also part of the entry view. Until it
+    // can be supplied by the donor, do not resolve named modules with it.
+    HSOpts.PrebuiltModuleFiles.clear();
+    HSOpts.PrebuiltModulePaths.clear();
+  }
   return ASTUnit::LoadFromASTFile(
       ASTDumpPath, CI.getPCHContainerOperations()->getRawReader(),
-      ASTUnit::LoadEverything, CI.getVirtualFileSystemPtr(), DiagOpts, Diags,
-      CI.getFileSystemOpts(), CI.getHeaderSearchOpts());
+      ASTUnit::LoadEverything, std::move(VFS), DiagOpts, Diags,
+      CI.getFileSystemOpts(), HSOpts);
 }
 
 /// Load the AST from a source-file, which is supposed to be located inside the

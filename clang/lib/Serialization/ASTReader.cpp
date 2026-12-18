@@ -193,6 +193,11 @@ void ChainedASTReaderListener::ReadX86RegisterParameterOptions(
   Second->ReadX86RegisterParameterOptions(Default, SoftFloat);
 }
 
+void ChainedASTReaderListener::ReadARMFloatABI(uint64_t Mode) {
+  First->ReadARMFloatABI(Mode);
+  Second->ReadARMFloatABI(Mode);
+}
+
 bool ChainedASTReaderListener::ReadTargetOptions(
     const TargetOptions &TargetOpts, StringRef ModuleFilename, bool Complain,
     bool AllowCompatibleDifferences) {
@@ -6753,6 +6758,8 @@ bool ASTReader::ParseCodeGenOptions(const RecordData &Record,
       SoftFloat = Record[Idx + 1] != 0;
     Listener.ReadX86RegisterParameterOptions(Record[Idx], SoftFloat);
   }
+  if (Idx + 2 < Record.size())
+    Listener.ReadARMFloatABI(Record[Idx + 2]);
 
   return Listener.ReadCodeGenOptions(CGOpts, ModuleFilename, Complain,
                                      AllowCompatibleDifferences);

@@ -134,6 +134,9 @@ bool hasABIEvidence(const json::Object &ABI, StringRef Language) {
   const auto RegCall = ABI.getInteger("regcall_version");
   if (Target.isX86() && RegCall != 3 && RegCall != 4)
     return false;
+  const auto ArmPCS = ABI.getString("arm_float_pcs");
+  if ((Target.isARM() || Target.isThumb()) && ArmPCS != "base" && ArmPCS != "vfp")
+    return false;
   const auto RegParm = ABI.getInteger("regparm_default");
   if (Target.getArch() != Triple::x86)
     return RegParm == -1;
@@ -213,7 +216,7 @@ json::Object SourceCTU::Site::identity() const {
 
 SourceCTU::SourceCTU(CompilerInstance &CI)
     : Context(CI.getASTContext()), Names(CI.getASTContext()),
-      ABI(getSourceCTUABI(Context, getSourceCTURegisters(CI.getCodeGenOpts()))),
+      ABI(getSourceCTUABI(Context, getSourceCTUABIOptions(CI.getCodeGenOpts()))),
       Language(getSourceCTULanguage(Context)) {
   const auto &Opts = CI.getAnalyzerOpts();
   Snapshot = Opts.CodexekCTUSnapshot.str();
@@ -511,7 +514,7 @@ StringRef SourceCTU::verifyAST(const ASTUnit *Unit, const Artifact &File) {
   if (Inserted && !Unit->getDiagnostics().hasErrorOccurred())
     if (auto Evidence = getSerializedSourceCTUEvidence(*Unit, File.Path))
       It->second = {std::move(Evidence->Digest),
-                    getSourceCTUABI(Unit->getASTContext(), Evidence->Registers)};
+                    getSourceCTUABI(Unit->getASTContext(), Evidence->Options)};
   if (It->second.Digest.empty())
     return "load-failed";
   if (It->second.Digest != File.Digest)

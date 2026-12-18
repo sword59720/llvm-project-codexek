@@ -1672,9 +1672,17 @@ void ASTWriter::WriteControlBlock(Preprocessor &PP, StringRef isysroot) {
 #include "clang/Basic/CodeGenOptions.def"
   // Keep these optional trailing values separate from PCH option validation.
   // Older readers ignore them. Older ASTs have no ABI evidence here.
-  if (PP.getTargetInfo().getTriple().getArch() == llvm::Triple::x86) {
+  const auto &Triple = PP.getTargetInfo().getTriple();
+  if (Triple.getArch() == llvm::Triple::x86) {
     Record.push_back(CGOpts.NumRegisterParameters);
     Record.push_back(CGOpts.FloatABI == "soft");
+  } else if (Triple.isARM() || Triple.isThumb()) {
+    // Preserve the positions of the existing x86 trailer fields. ARM uses
+    // the third slot: 0 = target default/softfp, 1 = soft, 2 = hard.
+    Record.push_back(0);
+    Record.push_back(0);
+    Record.push_back(CGOpts.FloatABI == "soft" ? 1 :
+                     CGOpts.FloatABI == "hard" ? 2 : 0);
   }
   Stream.EmitRecord(CODEGEN_OPTIONS, Record);
 

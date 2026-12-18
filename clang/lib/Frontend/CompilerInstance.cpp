@@ -305,6 +305,7 @@ void CompilerInstance::createVirtualFileSystem(
   DiagnosticsEngine Diags(DiagnosticIDs::create(), DiagOpts, DC,
                           ShouldOwnClient);
 
+  BaseVFS = BaseFS;
   VFS = createVFSFromCompilerInvocation(getInvocation(), Diags,
                                         std::move(BaseFS));
   // FIXME: Should this go into createVFSFromCompilerInvocation?
