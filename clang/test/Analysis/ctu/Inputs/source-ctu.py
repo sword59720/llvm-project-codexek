@@ -393,6 +393,33 @@ void use(void){clang_analyzer_eval(contained(2)==19);}
     assert "warning: TRUE" in stderr and only(events, "body-entered", "contained")
 
 
+def arm_vector_abi():
+    target = ("-target", "armv8.6a-none-linux-gnueabihf", "-march=armv8.6-a+bf16")
+    flags = ("-Xclang", "-mfloat-abi", "-Xclang")
+    typedef = "typedef __bf16 v4 __attribute__((vector_size(8)));"
+    main = write("arm-vector/app/main.c",
+                 typedef + "v4 foreign_vector(v4); v4 use(v4 x){return foreign_vector(x);}")
+    softfp = artifact(write("arm-vector/app/near.c",
+                            typedef + "v4 foreign_vector(v4 x){return x;}"),
+                      "arm-vector-softfp", *flags, "softfp", target=target)
+    hard = artifact(write("arm-vector/lib/far.c",
+                          typedef + "v4 foreign_vector(v4 x){return x;}"),
+                    "arm-vector-hard", *flags, "hard", target=target)
+    for mode, item, ir_type in (("softfp", softfp, "<2 x i32>"),
+                                ("hard", hard, "<4 x bfloat>")):
+        ir, _ = run(*target, *flags, mode, "-S", "-emit-llvm", item[0], "-o", "-")
+        assert f"{ir_type} @foreign_vector({ir_type}" in ir, ir
+        assert item[-1]["abi"]["arm_float_pcs"] == "vfp"
+    index = ROOT / "arm-vector.db"
+    make_index(index, [softfp, hard])
+    _, events = analyze(main, index, target=target, extra=(*flags, "hard"))
+    query = only(events, "query", "foreign_vector")[0]
+    # The same scalar PCS is insufficient for vector types. Source CTU must
+    # conservatively reject the call before selecting a donor.
+    assert query["result"] == "caller-evidence-unavailable", query
+    assert not only(events, "body-entered", "foreign_vector")
+
+
 def caller_overlay():
     original = write("overlays/lib/shared.h", "#define VALUE 17\n")
     alternate = write("overlays/app/shared.h", "#define VALUE 90000\n")
@@ -418,5 +445,6 @@ c_cases()
 initializer_cases()
 cpp_cases()
 arm_float_abi()
+arm_vector_abi()
 contained_definition()
 caller_overlay()
