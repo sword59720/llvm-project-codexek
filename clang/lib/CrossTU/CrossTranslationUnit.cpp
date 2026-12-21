@@ -133,7 +133,7 @@ struct SQLiteCTUIndex {
       loadClosureJson(Value);
       return;
     }
-    if (Value.starts_with("/")) {
+    if (Value.starts_with("/") || llvm::sys::path::is_absolute(Value)) {
       // V2-09: file path — read through the analysis VFS. MemoryBuffer::
       // getFile goes through llvm::sys::fs and hits the IO sandbox the
       // analysis process runs under; VFS reads are the sanctioned channel
