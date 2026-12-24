@@ -105,6 +105,10 @@ struct TaskConfig {
   bool DriverManaged = false;
   std::string OutputFormat;
   std::string OutputPath;
+  // C1: emit an AST even when the TU carries compilable errors. Only valid
+  // with action=emit_ast + format=ast; the control block records the error
+  // bit so readers without the matching opt-in still refuse the file.
+  std::optional<bool> AllowAstWithErrors;
 };
 
 /// Task config plus the shared config it references, both validated and

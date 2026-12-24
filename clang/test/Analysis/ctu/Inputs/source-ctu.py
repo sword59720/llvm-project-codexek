@@ -441,10 +441,11 @@ void use(void){clang_analyzer_eval(provider()==17);}
         assert only(events, "body-entered", "provider"), events
 
 
-c_cases()
-initializer_cases()
-cpp_cases()
-arm_float_abi()
-arm_vector_abi()
-contained_definition()
-caller_overlay()
+if __name__ == "__main__":
+    c_cases()
+    initializer_cases()
+    cpp_cases()
+    arm_float_abi()
+    arm_vector_abi()
+    contained_definition()
+    caller_overlay()

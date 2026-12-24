@@ -744,9 +744,15 @@ void AnalysisConsumer::HandleTranslationUnit(ASTContext &C) {
   // Avoid the call graph and inlining on a recovered AST. Analyzing valid
   // bodies as independent roots lets unknown callees use the conservative
   // call model instead of reaching a broken definition through inlining.
+  // C2: with codexek-ctu-source-function-level-admission the skipped-body
+  // gate isolates unproven roots and the inlining gate refuses unproven
+  // callees, so a recovered caller keeps both cross-TU inlining and the
+  // configured IPA enabled for its provably valid function bodies.
+  const bool FunctionLevelAdmission =
+      Opts.CodexekCTUSource && Opts.CodexekCTUSourceFunctionLevelAdmission;
   llvm::SaveAndRestore IPA(Opts.IPAMode);
   llvm::SaveAndRestore CTUEnabled(Opts.IsNaiveCTUEnabled);
-  if (RecoveredTU) {
+  if (RecoveredTU && !FunctionLevelAdmission) {
     Opts.IPAMode = "none";
     Opts.IsNaiveCTUEnabled = false;
   }

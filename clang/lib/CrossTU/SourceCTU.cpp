@@ -237,6 +237,33 @@ SourceCTU::SourceCTU(CompilerInstance &CI)
   }
   Index = absolutePath(Name);
 
+  // C1: admitted-body lists for recovered donors. The product passes a JSON
+  // object mapping a recovered donor source path to the USRs of the function
+  // bodies verified usable at preparation time. Key presence marks the donor
+  // as recovered even for an empty list (a recovered donor without verified
+  // bodies must withhold all of them); clean donors are absent.
+  json::Value AdmittedRoot(json::Object{});
+  if (!llvm::StringRef(Opts.CodexekCTUAdmittedBodies).trim().empty()) {
+    llvm::Expected<json::Value> RawAdmitted = json::parse(Opts.CodexekCTUAdmittedBodies);
+    if (!RawAdmitted) {
+      // Malformed evidence option: unusable, and the conservative direction
+      // holds anyway - recovered donors (control-block error bit) withhold
+      // every body without any list. Checked explicitly so the assertion
+      // build never aborts on an unchecked Expected.
+      llvm::errs() << "cx: warning: codexek-ctu-source-admitted-bodies is not "
+                      "valid JSON; recovered donors withhold all bodies\n";
+      llvm::consumeError(RawAdmitted.takeError());
+    } else
+      AdmittedRoot = std::move(*RawAdmitted);
+  }
+  if (const auto *AdmittedObject = AdmittedRoot.getAsObject())
+    for (const auto &[Donor, Names] : *AdmittedObject)
+      if (const auto *Array = Names.getAsArray()) {
+        RecoveredDonors.insert(std::string(Donor.str()));
+        for (const auto &Name : *Array)
+          if (const auto Spelling = Name.getAsString())
+            AdmittedBodies[Donor.str()].insert(std::string(*Spelling));
+      }
   emit(json::Object{{"kind", "capture-begin"}, {"index", Index}, {"snapshot", Snapshot},
                     {"entry", EntrySource}, {"entry_variant", EntryVariant},
                     {"language", Language}, {"abi", json::Object(ABI)},
@@ -505,16 +532,44 @@ SourceCTU::select(const DeclaratorDecl &D, StringRef USR, const Site &At,
   return Winner;
 }
 
+// C1: function-level admission for recovered donors. A donor is recovered
+// when the admitted-body evidence option names it, or when its loaded AST
+// replayed the control-block error bit. A recovered donor admits exactly
+// the bodies verified usable at preparation time; without any evidence
+// every body stays withheld while the declaration still imports. Clean
+// (error-free) donors admit everything.
+// Matching is by USR: qualified names collide across overloads, so a name
+// list would admit bodies whose verification was withheld.
+bool SourceCTU::admitBody(const FunctionDecl *FromFD, const Artifact &File) {
+  if (!RecoveredDonors.count(File.Source) && !RecoveredPaths.count(File.Path))
+    return true;
+  const auto Admitted = AdmittedBodies.find(File.Source);
+  if (Admitted == AdmittedBodies.end())
+    return false;
+  const auto Usr = usrFor(FromFD);
+  return !Usr.empty() && Admitted->second.count(Usr) > 0;
+}
+
 StringRef SourceCTU::verifyAST(const ASTUnit *Unit, const Artifact &File) {
   if (!Unit)
     return "load-failed";
   auto [It, Inserted] = Loaded.try_emplace(Unit);
-  // Imports may diagnose an unsupported definition to this AST's diagnostics
-  // engine later. Cache the status of the initial load, before any import.
-  if (Inserted && !Unit->getDiagnostics().hasErrorOccurred())
+  // Cache the evidence of the initial load, before any import can diagnose
+  // this unit. C1: source donor ASTs generated under controlled recovery
+  // carry the control-block error bit, so a load-time error status is
+  // expected and no longer disqualifies the unit - per-function admission
+  // (the body veto) owns the safety decision. The evidence derives from the
+  // serialized bytes and is unaffected by later import diagnostics.
+  if (Inserted) {
+    // The replayed error bit marks the donor as recovered even when the
+    // evidence option does not mention it: without verified-body claims
+    // every body stays withheld (the declaration still imports).
+    if (Unit->getDiagnostics().hasErrorOccurred())
+      RecoveredPaths.insert(File.Path);
     if (auto Evidence = getSerializedSourceCTUEvidence(*Unit, File.Path))
       It->second = {std::move(Evidence->Digest),
                     getSourceCTUABI(Unit->getASTContext(), Evidence->Options)};
+  }
   if (It->second.Digest.empty())
     return "load-failed";
   if (It->second.Digest != File.Digest)

@@ -57,10 +57,11 @@ static cl::opt<bool> EmitMetadata(
 class MapExtDefNamesConsumer : public ASTConsumer {
 public:
   MapExtDefNamesConsumer(ASTContext &Context, SourceCTUABIOptions RegParm,
-                         StringRef AstFilePath = {}, StringRef AstDigest = {})
+                         StringRef AstFilePath = {}, StringRef AstDigest = {},
+                         bool LoadSetErrorState = false)
       : Ctx(Context), SM(Context.getSourceManager()),
         CurrentFileName(AstFilePath.str()), AstHash(AstDigest.str()),
-        RegParm(RegParm) {
+        RegParm(RegParm), LoadSetErrorState(LoadSetErrorState) {
     if (EmitMetadata)
       Names.emplace(Ctx);
   }
@@ -88,6 +89,8 @@ private:
   std::string CurrentFileName;
   std::string AstHash;
   SourceCTUABIOptions RegParm;
+
+  bool LoadSetErrorState = false;
   std::optional<ASTNameGenerator> Names;
   std::map<std::string, llvm::json::Object> Metadata;
 };
@@ -163,7 +166,12 @@ void MapExtDefNamesConsumer::writeMetadata() {
     Definitions.push_back(std::move(Entry.second));
   llvm::json::Object Map{
       {"schema_version", 2}, {"language", getSourceCTULanguage(Ctx)},
-      {"complete", !Ctx.getDiagnostics().hasErrorOccurred()},
+      // C1: the load of a recovered donor AST sets the error state by
+      // design (control-block error bit); that does not invalidate the
+      // extracted definition map. Mapping-time diagnostics raised after the
+      // load still mark the map incomplete.
+      {"complete", LoadSetErrorState ||
+                       !Ctx.getDiagnostics().hasErrorOccurred()},
       {"abi", getSourceCTUABI(Ctx, RegParm)},
       {"definitions", std::move(Definitions)}};
   if (!AstHash.empty())
@@ -219,10 +227,18 @@ static bool HandleAST(StringRef AstPath) {
   std::unique_ptr<ASTUnit> Unit = ASTUnit::LoadFromASTFile(
       AstPath, CI->getPCHContainerOperations()->getRawReader(),
       ASTUnit::LoadASTOnly, llvm::vfs::getRealFileSystem(), DiagOpts, DiagEngine,
-      CI->getFileSystemOpts(), CI->getHeaderSearchOpts());
+      CI->getFileSystemOpts(), CI->getHeaderSearchOpts(),
+      /*LangOpts=*/nullptr, /*OnlyLocalDecls=*/false,
+      /*CaptureDiagnostics=*/CaptureDiagsKind::None,
+      /*AllowASTWithCompilerErrors=*/EmitMetadata);
 
   if (!Unit)
     return false;
+  // C1: reading a recovered donor AST sets the diagnostics error state as a
+  // side effect of the control-block error bit. That load-time state is
+  // expected under the metadata mode; only diagnostics raised while mapping
+  // remain fatal for this TU.
+  const bool LoadSetErrorState = DiagEngine->hasErrorOccurred();
 
   SerializedSourceCTUEvidence Evidence;
   if (EmitMetadata) {
@@ -241,10 +257,10 @@ static bool HandleAST(StringRef AstPath) {
 
   MapExtDefNamesConsumer Consumer =
       MapExtDefNamesConsumer(Unit->getASTContext(), Evidence.Options, AbsPath,
-                             Evidence.Digest);
+                             Evidence.Digest, LoadSetErrorState);
   Consumer.HandleTranslationUnit(Unit->getASTContext());
 
-  return !EmitMetadata || !DiagEngine->hasErrorOccurred();
+  return !EmitMetadata || !DiagEngine->hasErrorOccurred() || LoadSetErrorState;
 }
 
 static int HandleFiles(ArrayRef<std::string> SourceFiles,

@@ -17,6 +17,7 @@
 #include "clang/Basic/DiagnosticDriver.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/CrossTU/CrossTUDiagnostic.h"
+#include "clang/CrossTU/FunctionBodyAdmission.h"
 #include "clang/Driver/CreateASTUnitFromArgs.h"
 #include "clang/Frontend/ASTUnit.h"
 #include "clang/Frontend/CompilerInstance.h"
@@ -1558,10 +1559,17 @@ CrossTranslationUnitContext::ASTLoader::loadFromDump(StringRef ASTDumpPath) {
     HSOpts.PrebuiltModuleFiles.clear();
     HSOpts.PrebuiltModulePaths.clear();
   }
+  // C1: source donor ASTs are generated under controlled recovery and
+  // carry the control-block error bit. Function-level admission (the body
+  // veto and the analysis-side skipped-body gate) owns the safety decision;
+  // ordinary (object CTU) loads keep the strict rejection.
   return ASTUnit::LoadFromASTFile(
       ASTDumpPath, CI.getPCHContainerOperations()->getRawReader(),
       ASTUnit::LoadEverything, std::move(VFS), DiagOpts, Diags,
-      CI.getFileSystemOpts(), HSOpts);
+      CI.getFileSystemOpts(), HSOpts,
+      /*LangOpts=*/nullptr, /*OnlyLocalDecls=*/false,
+      /*CaptureDiagnostics=*/CaptureDiagsKind::None,
+      /*AllowASTWithCompilerErrors=*/SourceMode);
 }
 
 /// Load the AST from a source-file, which is supposed to be located inside the
@@ -1946,8 +1954,18 @@ bool CrossTranslationUnitContext::shouldImportForeignBody(
   if (ObjectOnly) return false;
   if (Source) {
     auto *Import = Source->Importing;
-    if (!Import || FromFD->isInvalidDecl())
+    if (!Import)
       return false;
+    // C1: a serialized invalid declaration never yields a usable body.
+    // Record the withholding so the observation stream distinguishes it
+    // from load and candidate failures.
+    if (FromFD->isInvalidDecl()) {
+      const auto At = Source->importSite(Import->File, Import->Requested);
+      Source->record("body-rejected", {{"usr", getLookupName(FromFD).value_or("")},
+                                       {"caller", At.identity()},
+                                       {"result", "body-contains-errors"}});
+      return false;
+    }
     auto Importer = ASTUnitImporterMap.find(FromFD->getTranslationUnitDecl());
     if (Importer == ASTUnitImporterMap.end())
       return false;
@@ -1972,6 +1990,28 @@ bool CrossTranslationUnitContext::shouldImportForeignBody(
                                      {"required", Import->File.identity()},
                                      {"result", "local-to-donor"}});
       }
+    }
+    // C1: function-level admission. A recovered donor admits exactly the
+    // bodies verified usable at preparation time; everything else keeps the
+    // declaration only. The decision is recorded so the observation stream
+    // distinguishes withheld bodies from load or candidate failures.
+    if (!Source->admitBody(FromFD, Import->File)) {
+      const auto At = Source->importSite(Import->File, Import->Requested);
+      Source->record("body-rejected", {{"usr", getLookupName(FromFD).value_or("")},
+                                       {"caller", At.identity()},
+                                       {"result", "body-not-admitted"}});
+      return false;
+    }
+    // C1: structural safety net on the deserialized AST itself. Clean
+    // (error-free) donors pass unchanged; a body carrying invalid nodes,
+    // recovery expressions or an unresolved goto is withheld even when no
+    // admitted-body evidence was supplied for its donor.
+    if (!usableFunctionBody(FromFD)) {
+      const auto At = Source->importSite(Import->File, Import->Requested);
+      Source->record("body-rejected", {{"usr", getLookupName(FromFD).value_or("")},
+                                       {"caller", At.identity()},
+                                       {"result", "body-contains-errors"}});
+      return false;
     }
     Import->Bodies.push_back(FromFD);
     return true;

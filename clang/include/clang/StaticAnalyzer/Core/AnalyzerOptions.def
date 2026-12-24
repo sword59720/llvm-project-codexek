@@ -93,6 +93,12 @@ ANALYZER_OPTION(bool, CodexekCTUSource, "codexek-ctu-source",
                 "Use the codeXek source CTU index and version 2 observations.",
                 false)
 
+ANALYZER_OPTION(bool, CodexekCTUSourceFunctionLevelAdmission,
+                "codexek-ctu-source-function-level-admission",
+                "C2: allow a recovered caller TU (local semantic errors "
+                "confined to skipped function bodies) to keep cross-TU "
+                "inlining enabled for its provably valid function bodies",
+                false)
 ANALYZER_OPTION(bool, CodexekCTUSourceCoverageComplete,
                 "codexek-ctu-source-coverage-complete",
                 "The supplied source snapshot has an enumerated project scope.",
@@ -554,6 +560,12 @@ ANALYZER_OPTION(
 ANALYZER_OPTION(StringRef, CTUDir, "ctu-dir",
                 "The directory containing the CTU related files.", "")
 
+ANALYZER_OPTION(
+    StringRef, CodexekCTUAdmittedBodies, "codexek-ctu-source-admitted-bodies",
+    "C1: JSON object mapping a recovered donor source path to the list of "
+    "function names whose bodies were verified usable at donor preparation "
+    "time. Bodies of recovered donors absent from the list are withheld",
+    "")
 ANALYZER_OPTION(StringRef, CodexekCTUEntry, "codexek-ctu-source-entry",
                 "Absolute logical input source for the source CTU task.", "")
 

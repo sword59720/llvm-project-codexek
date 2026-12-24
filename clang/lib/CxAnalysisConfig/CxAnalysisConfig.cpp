@@ -862,7 +862,8 @@ Expected<TaskConfig> mapTaskConfig(const Node &Root) {
   std::string OPath = (Path + ".output").str();
   if (Error E = requireObject(*Output, OPath))
     return E;
-  static constexpr StringRef OutputAllowed[] = {"format", "path", "recovery_path"};
+  static constexpr StringRef OutputAllowed[] = {"format", "path", "recovery_path",
+                                                "allow_with_errors"};
   if (Error E = rejectUnknownFields(*Output, OPath, OutputAllowed))
     return E;
   const Node *Format = getField(*Output, "format");
@@ -889,6 +890,12 @@ Expected<TaskConfig> mapTaskConfig(const Node &Root) {
   if (const Node *V = getField(*Output, "recovery_path"))
     if (Error E = readAbsolutePath(*V, OPath + ".recovery_path", Out.RecoveryOutput))
       return E;
+  if (const Node *V = getField(*Output, "allow_with_errors"))
+    if (Error E = readOptBool(*V, OPath + ".allow_with_errors",
+                              Out.AllowAstWithErrors))
+      return E;
+  if (Out.AllowAstWithErrors.value_or(false) && Out.OutputFormat != "ast")
+    return fail(OPath + ": allow_with_errors is only valid with format 'ast'");
   if (Out.DriverManaged &&
       ((Out.Action == "syntax_only") != (Out.OutputFormat == "none") ||
        (Out.Action == "preprocess") != (Out.OutputFormat == "preprocessed") ||

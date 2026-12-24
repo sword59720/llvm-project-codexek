@@ -18,6 +18,7 @@
 #include "clang/Analysis/CodexekKBInline.h"
 #include "clang/Basic/FileManager.h"
 #include "clang/CrossTU/CrossTranslationUnit.h"
+#include "clang/CrossTU/FunctionBodyAdmission.h"
 #include "clang/StaticAnalyzer/Core/CheckerManager.h"
 #include "clang/StaticAnalyzer/Core/PathSensitive/CallEvent.h"
 #include "clang/StaticAnalyzer/Core/PathSensitive/DynamicExtent.h"
@@ -1133,6 +1134,22 @@ bool ExprEngine::shouldInlineCall(const CallEvent &Call, const Decl *D,
       return false;
 
   } else {
+    // C2: in a recovered caller under function-level admission only
+    // provably usable bodies may inline. Unproven callees - local bodies
+    // with invalid nodes as well as foreign bodies withheld at import time
+    // - fall back to the conservative call model, and non-function callees
+    // (blocks, ObjC methods) stay conservative too: the pre-C2 recovered
+    // caller ran with IPA=none, so nothing was inlined there either. The
+    // verdict joins the same function-summary memo as the static properties
+    // below, so each callee body is walked once per analysis. This TU only
+    // reaches the analyzer when its errors are confined to skipped bodies,
+    // so the diagnostics state identifies the recovered-caller mode.
+    if (Opts.CodexekCTUSourceFunctionLevelAdmission && Opts.IsNaiveCTUEnabled &&
+        getContext().getDiagnostics().hasErrorOccurred() &&
+        !cross_tu::usableFunctionBody(dyn_cast<FunctionDecl>(D))) {
+      Engine.FunctionSummaries->markShouldNotInline(D);
+      return false;
+    }
     // We haven't actually checked the static properties of this function yet.
     // Do that now, and record our decision in the function summaries.
     if (mayInlineDecl(CalleeADC)) {

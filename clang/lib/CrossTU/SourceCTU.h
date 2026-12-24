@@ -45,6 +45,10 @@ public:
   };
 
   explicit SourceCTU(CompilerInstance &CI);
+
+  // C1 function-level admission: decide whether a foreign body may be
+  // imported based on the donor's recovery state and the admitted-body list.
+  bool admitBody(const FunctionDecl *FromFD, const Artifact &File);
   ~SourceCTU();
 
   Site site(const Decl *Caller, SourceLocation Loc) const;
@@ -84,6 +88,14 @@ private:
   unsigned Dropped = 0, Emitted = 0, EventBytes = 0, CandidateRows = 0;
   llvm::StringMap<unsigned> Counts;
   llvm::DenseMap<const FunctionDecl *, Artifact> Origins;
+  // C1: donor source path -> admitted (verified usable) function names.
+  // Owned copies: the parsed option value dies with the constructor.
+  std::map<std::string, std::set<std::string>> AdmittedBodies;
+  std::set<std::string> RecoveredDonors;
+  // C1: AST paths whose load replayed the control-block error bit - the
+  // donor was generated under controlled recovery even when no admitted
+  // evidence was supplied for it.
+  std::set<std::string> RecoveredPaths;
 
   struct LoadedEvidence {
     std::string Digest;

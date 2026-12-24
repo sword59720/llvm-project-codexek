@@ -5844,6 +5844,11 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
         CxConfig = std::move(*Result);
         CmdArgs.push_back("--cx-analysis-config");
         CmdArgs.push_back(Args.MakeArgString(CxArg->getValue()));
+        // C1: managed donor ASTs are generated with the control-block error
+        // bit set (source CTU function-level admission). The flag lives in
+        // the preprocessor options and is inert for non-PCH jobs.
+        if (CxConfig->Task.AllowAstWithErrors.value_or(false))
+          CmdArgs.push_back("-fallow-pch-with-compiler-errors");
       }
     }
   }
